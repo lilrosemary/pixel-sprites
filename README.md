@@ -51,9 +51,13 @@ the editor's help for each):
 | Color | `saturation`, `color_levels`, `palette` |
 | Highlight | `highlight_fill`, `highlight_rim`, `highlight_pulse`, `highlight_pulse_speed`, `highlight_whiten` |
 
-For stop-motion animation (a few stepped poses) `update_interval = 0`
-shows a new pose the next frame (checking whether the pose changed is
-cheap); a longer interval steps smooth animations into frames. `view_angles`
+For stop-motion animation (a few stepped poses) use `update_interval = 0`:
+every frame each sprite checks whether its body's pose changed (about
+10 µs plus 0.4 µs per bone of a skinned mesh) and a pose seen before
+shows in the very frame it's set (the renderer processes after other
+nodes, `process_priority` 1000 unless the scene sets one); a new pose
+shows a frame later, once rendered. A longer interval steps smooth
+animations into frames. `view_angles`
 (e.g. 8) limits the directions bodies are drawn from, which also means
 fewer sprites to render and keep.
 

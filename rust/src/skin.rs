@@ -140,28 +140,60 @@ fn packed<T: FromGodot>(arrays: &VarArray, array: ArrayType) -> Option<T> {
         .and_then(|value| value.try_to::<T>().ok())
 }
 
-/// Bind transforms of a skinned mesh instance's current pose (bone's global
-/// pose times bind pose, by bind index), None if it isn't skinned.
-pub fn bind_transforms(instance: &Gd<MeshInstance3D>) -> Option<Vec<Transform3D>> {
-    let skin = instance.get_skin()?;
-    let path = instance.get_skeleton_path();
-    if path.is_empty() {
-        return None;
+/// Which bones of its skeleton a skinned mesh instance is bound to, read
+/// once (when the body is scanned).
+pub struct SkinBinding {
+    skeleton: Gd<Skeleton3D>,
+    /// Bone and bind pose by bind index (bone -1 = not found).
+    binds: Vec<(i32, Transform3D)>,
+}
+
+impl SkinBinding {
+    /// None if the instance isn't skinned.
+    pub fn of(instance: &Gd<MeshInstance3D>) -> Option<Self> {
+        let skin = instance.get_skin()?;
+        let path = instance.get_skeleton_path();
+        if path.is_empty() {
+            return None;
+        }
+        let skeleton = instance.get_node_or_null(&path)?.try_cast::<Skeleton3D>().ok()?;
+        let binds = (0..skin.get_bind_count())
+            .map(|i| {
+                let mut bone = skin.get_bind_bone(i);
+                if bone < 0 {
+                    bone = skeleton.find_bone(&skin.get_bind_name(i).to_string());
+                }
+                (bone, skin.get_bind_pose(i))
+            })
+            .collect();
+        Some(Self { skeleton, binds })
     }
-    let skeleton = instance.get_node_or_null(&path)?.try_cast::<Skeleton3D>().ok()?;
-    let binds = (0..skin.get_bind_count())
-        .map(|i| {
-            let mut bone = skin.get_bind_bone(i);
-            if bone < 0 {
-                bone = skeleton.find_bone(&skin.get_bind_name(i).to_string());
-            }
-            let pose = if bone >= 0 {
-                skeleton.get_bone_global_pose(bone)
-            } else {
-                Transform3D::IDENTITY
-            };
-            pose * skin.get_bind_pose(i)
-        })
-        .collect();
-    Some(binds)
+
+    /// Current global poses of the bound bones, by bind index (cheap: one
+    /// engine call per bind).
+    pub fn bone_poses(&self) -> Vec<Transform3D> {
+        if !self.skeleton.is_instance_valid() {
+            return Vec::new();
+        }
+        self.binds
+            .iter()
+            .map(|(bone, _)| {
+                if *bone >= 0 {
+                    self.skeleton.get_bone_global_pose(*bone)
+                } else {
+                    Transform3D::IDENTITY
+                }
+            })
+            .collect()
+    }
+
+    /// Bind transforms (bone's global pose times bind pose) of given bone
+    /// poses, see [`SkinSource::pose`].
+    pub fn bind_transforms(&self, bone_poses: &[Transform3D]) -> Vec<Transform3D> {
+        self.binds
+            .iter()
+            .zip(bone_poses)
+            .map(|((_, bind), pose)| *pose * *bind)
+            .collect()
+    }
 }

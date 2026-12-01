@@ -55,7 +55,7 @@ pub struct PixelSprite {
 
     /// Meshes making up the body, scanned again once nodes were added or
     /// removed under the parent ([method invalidate_geometry]).
-    geometry: Vec<Gd<GeometryInstance3D>>,
+    geometry: Vec<BodyPart>,
 
     geometry_valid: bool,
 
@@ -75,6 +75,19 @@ pub struct PixelSprite {
     needs_update: bool,
 
     highlight: Color,
+}
+
+/// Mesh of the body with what checking it needs, found when the body is
+/// scanned (fewer engine calls on every check).
+#[derive(Clone)]
+struct BodyPart {
+    geometry: Gd<GeometryInstance3D>,
+    /// Node3D parents up to the body (excluded), None if a node of another
+    /// kind is in between.
+    parents: Option<Vec<Gd<Node3D>>>,
+    instance: Option<Gd<MeshInstance3D>>,
+    csg: Option<Gd<CsgShape3D>>,
+    skin: Option<std::rc::Rc<skin::SkinBinding>>,
 }
 
 /// What a sprite depends on: the camera's rotation relative to the body,
@@ -189,15 +202,7 @@ impl PixelSprite {
     /// sprite.
     #[func]
     pub fn is_in_view(&self, frustum: Array<Plane>) -> bool {
-        let Some(shown) = &self.shown else {
-            return true;
-        };
-        if !self.base().is_visible_in_tree() {
-            return false;
-        }
-        let radius = shown.borrow().radius();
-        let position = self.base().get_global_position();
-        frustum.iter_shared().all(|plane| plane.distance_to(position) <= radius)
+        self.in_frustum(&frustum.iter_shared().collect::<Vec<_>>())
     }
 }
 
@@ -252,6 +257,19 @@ impl INode3D for PixelSprite {
 }
 
 impl PixelSprite {
+    /// See [`PixelSprite::is_in_view`].
+    pub fn in_frustum(&self, frustum: &[Plane]) -> bool {
+        let Some(shown) = &self.shown else {
+            return true;
+        };
+        if !self.base().is_visible_in_tree() {
+            return false;
+        }
+        let radius = shown.borrow().radius();
+        let position = self.base().get_global_position();
+        frustum.iter().all(|plane| plane.distance_to(position) <= radius)
+    }
+
     /// Sprite rendered by given cache.
     pub fn create(cache: CacheRef) -> Gd<Self> {
         let mut sprite = Self::new_alloc();
@@ -401,27 +419,27 @@ impl PixelSprite {
             camera_basis = Basis::from_axis_angle(Vector3::UP, (yaw / angle).round() * angle - yaw) * camera_basis;
         }
         let mut parts = Vec::new();
-        for geometry in self.geometry() {
-            if !self.is_shown(&geometry) {
+        for part in self.geometry() {
+            if !self.is_shown(&part) {
                 continue;
             }
             let mut surface_materials = Vec::new();
             let mut binds = None;
-            let mesh = if let Ok(csg) = geometry.clone().try_cast::<CsgShape3D>() {
+            let mesh = if let Some(csg) = &part.csg {
                 let meshes = csg.get_meshes();
                 if meshes.len() < 2 {
                     // built later in the frame
                     return None;
                 }
                 meshes.get(1).and_then(|m| m.try_to::<Gd<Mesh>>().ok())
-            } else if let Ok(instance) = geometry.clone().try_cast::<MeshInstance3D>() {
+            } else if let Some(instance) = &part.instance {
                 let mesh = instance.get_mesh();
                 if let Some(mesh) = &mesh {
                     for i in 0..mesh.get_surface_count() {
                         surface_materials.push(instance.get_surface_override_material(i));
                     }
                 }
-                binds = skin::bind_transforms(&instance);
+                binds = part.skin.as_ref().map(|skin| skin.bind_transforms(&skin.bone_poses()));
                 mesh
             } else {
                 None
@@ -431,10 +449,10 @@ impl PixelSprite {
             };
             parts.push(Part {
                 mesh,
-                transform: self.relative_transform(&geometry.clone().upcast()),
-                material_override: geometry.get_material_override(),
+                transform: self.relative_transform(&part),
+                material_override: part.geometry.get_material_override(),
                 surface_materials,
-                casts_shadow: geometry.get_cast_shadows_setting() != ShadowCastingSetting::OFF,
+                casts_shadow: part.geometry.get_cast_shadows_setting() != ShadowCastingSetting::OFF,
                 binds,
             });
         }
@@ -456,19 +474,17 @@ impl PixelSprite {
             (cache.settings.pixels_per_unit, cache.settings.view_angles)
         };
         let mut parts = Vec::new();
-        for geometry in self.geometry() {
-            if self.is_shown(&geometry) {
-                let instance = geometry.clone().try_cast::<MeshInstance3D>().ok();
-                let mesh = instance
-                    .as_ref()
-                    .and_then(|instance| instance.get_mesh())
-                    .map(|mesh| mesh.instance_id());
+        for part in self.geometry() {
+            if self.is_shown(&part) {
                 parts.push((
-                    geometry.instance_id(),
-                    self.relative_transform(&geometry.clone().upcast()),
-                    geometry.get_material_override().map(|m| m.instance_id()),
-                    mesh,
-                    instance.as_ref().and_then(skin::bind_transforms),
+                    part.geometry.instance_id(),
+                    self.relative_transform(&part),
+                    part.geometry.get_material_override().map(|m| m.instance_id()),
+                    part.instance
+                        .as_ref()
+                        .and_then(|instance| instance.get_mesh())
+                        .map(|mesh| mesh.instance_id()),
+                    part.skin.as_ref().map(|skin| skin.bone_poses()),
                 ));
             }
         }
@@ -482,7 +498,7 @@ impl PixelSprite {
 
     /// The body's drawn meshes, scanned again if invalidated. They're hidden
     /// from then on (the sprite and its shadow mesh draw them).
-    fn geometry(&mut self) -> Vec<Gd<GeometryInstance3D>> {
+    fn geometry(&mut self) -> Vec<BodyPart> {
         if !self.geometry_valid {
             self.geometry_valid = true;
             self.geometry.clear();
@@ -493,7 +509,7 @@ impl PixelSprite {
                 .unwrap_or_default();
             if let Some(target) = self.target.clone() {
                 let mut found = Vec::new();
-                find_geometry(&target.upcast(), &excluded, &mut found);
+                find_geometry(&target.clone().upcast(), &excluded, &mut found);
                 // meshes no longer part of the body are drawn again
                 let ids: Vec<InstanceId> = found.iter().map(|geometry| geometry.instance_id()).collect();
                 self.original_layers.retain(|id, layers| {
@@ -512,53 +528,76 @@ impl PixelSprite {
                         geometry.set_layer_mask(0);
                         layers
                     });
-                    self.geometry.push(geometry);
+                    let instance = geometry.clone().try_cast::<MeshInstance3D>().ok();
+                    self.geometry.push(BodyPart {
+                        parents: parents_up_to(&geometry, &target),
+                        csg: geometry.clone().try_cast::<CsgShape3D>().ok(),
+                        skin: instance.as_ref().and_then(skin::SkinBinding::of).map(std::rc::Rc::new),
+                        instance,
+                        geometry,
+                    });
                 }
             }
         }
-        self.geometry.retain(|geometry| geometry.is_instance_valid());
+        self.geometry.retain(|part| part.geometry.is_instance_valid());
         self.geometry.clone()
     }
 
-    /// Transform of a node under the body relative to it. Composed of local
+    /// Transform of a mesh of the body relative to the body. Composed of local
     /// transforms, so it stays exactly the same while the body moves.
-    fn relative_transform(&self, node: &Gd<Node3D>) -> Transform3D {
-        let Some(target) = &self.target else {
-            return node.get_transform();
-        };
-        let mut relative = node.get_transform();
-        let mut parent = node.get_parent();
-        while let Some(current) = parent {
-            if current == target.clone().upcast::<Node>() {
-                return relative;
-            }
-            match current.clone().try_cast::<Node3D>() {
-                Ok(node_3d) => relative = node_3d.get_transform() * relative,
-                Err(_) => break,
-            }
-            parent = current.get_parent();
+    fn relative_transform(&self, part: &BodyPart) -> Transform3D {
+        let geometry = &part.geometry;
+        match (&part.parents, &self.target) {
+            (Some(parents), _) => parents.iter().fold(geometry.get_transform(), |relative, parent| {
+                parent.get_transform() * relative
+            }),
+            (None, Some(target)) => target.get_global_transform().affine_inverse() * geometry.get_global_transform(),
+            (None, None) => geometry.get_transform(),
         }
-        target.get_global_transform().affine_inverse() * node.get_global_transform()
     }
 
-    /// Whether the geometry and all its parents up to the body are visible
-    /// (the body itself may be hidden until it appears).
-    fn is_shown(&self, geometry: &Gd<GeometryInstance3D>) -> bool {
-        let target = self.target.clone().map(|t| t.upcast::<Node>());
-        let mut node: Option<Gd<Node>> = Some(geometry.clone().upcast());
-        while let Some(current) = node {
-            if Some(&current) == target.as_ref() {
-                break;
-            }
-            if let Ok(node_3d) = current.clone().try_cast::<Node3D>()
-                && !node_3d.is_visible()
-            {
-                return false;
-            }
-            node = current.get_parent();
+    /// Whether the mesh and all its parents up to the body are visible (the
+    /// body itself may be hidden until it appears).
+    fn is_shown(&self, part: &BodyPart) -> bool {
+        if !part.geometry.is_visible() {
+            return false;
         }
-        true
+        match &part.parents {
+            Some(parents) => parents.iter().all(|parent| parent.is_visible()),
+            None => {
+                let target = self.target.clone().map(|t| t.upcast::<Node>());
+                let mut node = part.geometry.get_parent();
+                while let Some(current) = node {
+                    if Some(&current) == target.as_ref() {
+                        break;
+                    }
+                    if let Ok(node_3d) = current.clone().try_cast::<Node3D>()
+                        && !node_3d.is_visible()
+                    {
+                        return false;
+                    }
+                    node = current.get_parent();
+                }
+                true
+            }
+        }
     }
+}
+
+/// Node3D parents of the geometry up to the target (excluded), None if a
+/// node of another kind is in between.
+fn parents_up_to(geometry: &Gd<GeometryInstance3D>, target: &Gd<Node3D>) -> Option<Vec<Gd<Node3D>>> {
+    let target = target.clone().upcast::<Node>();
+    let mut parents = Vec::new();
+    let mut node = geometry.get_parent();
+    while let Some(current) = node {
+        if current == target {
+            return Some(parents);
+        }
+        parents.push(current.clone().try_cast::<Node3D>().ok()?);
+        node = current.get_parent();
+    }
+    None
 }
 
 /// Meshes making up the body under `node`: mesh instances and root CSG

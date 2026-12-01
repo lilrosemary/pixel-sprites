@@ -9,6 +9,10 @@ use godot::prelude::*;
 use crate::cache::{CacheRef, MAX_OUTLINE_WIDTH, Settings, SpriteCache};
 use crate::sprite::{PixelSprite, is_class};
 
+/// Process priority the renderer gets unless the scene sets one: after
+/// other nodes (animations), so their changes show in the same frame.
+const PROCESS_PRIORITY: i32 = 1000;
+
 /// Draws 3D bodies as pixel art: adds a [PixelSprite] to every target under
 /// its parent ([member target_class], [member target_group]), also to those
 /// added later, removing the renderer draws their meshes again. Sprites of a
@@ -264,6 +268,10 @@ pub struct PixelSpriteRenderer {
     /// Whether settings changed since they were passed to the cache.
     settings_dirty: bool,
 
+    /// Whether the default process priority was set, see
+    /// [`PROCESS_PRIORITY`].
+    priority_set: bool,
+
     /// Target class and group the sprites were added for.
     targets: Option<(StringName, StringName)>,
 }
@@ -367,6 +375,17 @@ impl PixelSpriteRenderer {
 
 #[godot_api]
 impl INode for PixelSpriteRenderer {
+    fn enter_tree(&mut self) {
+        if !self.priority_set {
+            // after animations and everything moving bodies, so a pose
+            // shows in the frame it's set (unless changed in the scene)
+            self.priority_set = true;
+            if self.base().get_process_priority() == 0 {
+                self.base_mut().set_process_priority(PROCESS_PRIORITY);
+            }
+        }
+    }
+
     fn ready(&mut self) {
         let cache = SpriteCache::create(self.settings());
         let viewports = cache.borrow().nodes();
@@ -472,11 +491,14 @@ impl PixelSpriteRenderer {
         let sprites = &self.sprites;
         self.update_slots.retain(|id, _| sprites.contains_key(id));
         let camera = self.base().get_viewport().and_then(|v| v.get_camera_3d());
-        let frustum: Array<Plane> = camera.as_ref().map(|c| c.get_frustum()).unwrap_or_default();
+        let frustum: Vec<Plane> = camera
+            .as_ref()
+            .map(|c| c.get_frustum().iter_shared().collect())
+            .unwrap_or_default();
         let mut due = Vec::new();
         for (id, sprite) in &self.sprites {
             // updated once it may be seen again
-            if !sprite.bind().is_in_view(frustum.clone()) {
+            if !sprite.bind().in_frustum(&frustum) {
                 continue;
             }
             let slot = (self.time / self.update_interval.max(0.001) + phase(*id) * self.update_stagger).floor() as i64;
