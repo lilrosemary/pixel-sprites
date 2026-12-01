@@ -1,0 +1,353 @@
+// Pixel art sprite of a body (PixelSprite) rendered by PixelSpriteRenderer:
+// a camera facing quad through the body's origin showing the color image. It's lit by the world's lights (posterized) with normals
+// and positions from the data image and writes the body's depth, so it
+// intersects the world and receives shadows as the meshes would. Empty
+// pixels next to the body form its outline, pixels behind a depth edge
+// inside it are darkened, convex edges lightened. The look parameters are
+// set by PixelSpriteRenderer.
+shader_type spatial;
+render_mode cull_disabled, diffuse_lambert, specular_disabled;
+
+// Opacity of a neighbouring pixel making an empty pixel an outline (keep in
+// sync with OUTLINE_ALPHA in rust/src/cache.rs)
+const float OUTLINE_ALPHA = 0.5;
+
+const float BAYER_4X4[16] = float[](
+	0., 8., 2., 10.,
+	12., 4., 14., 6.,
+	3., 11., 1., 9.,
+	15., 7., 13., 5.
+);
+
+const ivec2 NEIGHBOURS[4] = ivec2[](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+
+uniform sampler2D color_texture : source_color, filter_nearest;
+uniform sampler2D data_texture : filter_nearest;
+// The image on the quad: min x, min y, max x, max y in world units relative
+// to the body's origin (y up)
+uniform vec4 rect;
+// Depth stored in the data image is scaled by it
+uniform float depth_range = 1.;
+uniform float pixels_per_unit = 32.;
+
+group_uniforms rendering;
+// Move by whole sprite pixels on a grid fixed in the world
+uniform bool snap_to_pixels = false;
+// Opacity below 1 is dithered, otherwise cut at a half
+uniform bool alpha_dither = true;
+// Moves the written depth toward the camera, so the feet aren't hidden by
+// the tile they stand on
+uniform float depth_bias = 0.03;
+
+group_uniforms outline;
+uniform vec4 outline_color : source_color = vec4(0., 0., 0., 1.);
+// Pixels, 0 = no outline
+uniform int outline_width : hint_range(0, 3) = 1;
+// The outline and inner outline (depth edges) are measured in pixels of the
+// screen instead of the sprite (as thin as the screen allows at any zoom)
+uniform bool outline_in_screen_pixels = true;
+// Whether diagonal pixels count (square instead of rounded outline)
+uniform bool outline_corners = false;
+// Outline colored by the body pixel next to it (selective outline)
+uniform float outline_tint : hint_range(0., 1.) = 0.;
+// Brightness of the tinted outline relative to the body
+uniform float outline_tint_shade : hint_range(0., 1.) = 0.35;
+
+group_uniforms edges;
+// How much pixels behind a depth edge inside the body are darkened
+uniform float inner_outline : hint_range(0., 1.) = 0.5;
+// Depth difference (world units) of neighbouring pixels being an edge
+uniform float depth_edge = 0.12;
+// How much convex edges between faces are lightened (relative to their
+// color)
+uniform float edge_highlight : hint_range(0., 2.) = 0.5;
+// Difference of normals (1 - dot) of neighbouring pixels being an edge
+uniform float normal_edge : hint_range(0., 1.) = 0.3;
+
+group_uniforms light;
+// Light levels, 0 = smooth light
+uniform float light_steps = 3.;
+// Dither between the light levels instead of hard bands
+uniform bool light_dither = false;
+// Light of a whole sprite pixel computed at its center (shadow edges follow
+// sprite pixels)
+uniform bool pixel_light = true;
+// How much shadows darken the body (only shadows for the directional light)
+uniform float shadow_strength : hint_range(0., 1.) = 1.;
+// Light level to light color (e.g. hue shifted shadows), used with
+// use_light_ramp
+uniform sampler2D light_ramp : source_color, repeat_disable;
+uniform bool use_light_ramp = false;
+// The body's own color added regardless of light
+uniform float self_light : hint_range(0., 1.) = 0.;
+// Light added on the body's edge on one side, alpha is the strength
+uniform vec4 rim_color : source_color = vec4(1., 1., 1., 0.);
+// Side of the rim light in sprite pixels (y down)
+uniform ivec2 rim_direction = ivec2(0, -1);
+
+group_uniforms color;
+uniform float saturation : hint_range(0., 2.) = 1.;
+// Levels of each color channel, 0 = no posterization
+uniform float color_levels = 0.;
+// Colors snapped to the nearest of the first row of the palette image, used
+// with use_palette
+uniform sampler2D palette : source_color, filter_nearest;
+uniform bool use_palette = false;
+
+group_uniforms highlight;
+// See PixelSprite.set_highlight
+instance uniform vec4 highlight_color : source_color = vec4(0.);
+uniform float highlight_fill : hint_range(0., 1.) = 0.25;
+uniform float highlight_rim : hint_range(0., 1.) = 0.75;
+uniform float highlight_pulse : hint_range(0., 1.) = 0.35;
+uniform float highlight_pulse_speed = 4.;
+uniform float highlight_whiten : hint_range(0., 1.) = 0.5;
+
+// Position on the quad relative to the body's origin
+varying vec2 v_pos;
+// Sprite pixel of the fragment, for dithering the light
+varying vec2 v_cell;
+
+
+// Threshold of the ordered dither in given pixel cell, from 0 to 1
+float dither_threshold(vec2 cell) {
+	ivec2 c = ivec2(mod(cell, 4.));
+	return (BAYER_4X4[c.y * 4 + c.x] + 0.5) / 16.;
+}
+
+
+// Whether a pixel of given opacity is drawn in given pixel cell
+bool dither(float alpha, vec2 cell) {
+	return alpha > dither_threshold(cell);
+}
+
+
+// Light posterized into `steps` levels, dithered between the two nearest
+// ones
+float dithered_steps(float light, float steps, vec2 cell) {
+	float scaled = light * steps;
+	float level = floor(scaled);
+	return (level + step(dither_threshold(cell), scaled - level)) / steps;
+}
+
+
+vec4 fetch(sampler2D image, ivec2 px) {
+	ivec2 size = textureSize(image, 0);
+	if (any(lessThan(px, ivec2(0))) || any(greaterThanEqual(px, size))) {
+		return vec4(0.);
+	}
+	return texelFetch(image, px, 0);
+}
+
+
+// Depth of a data pixel toward the camera from the body's origin
+float data_depth(vec4 data) {
+	return data.a > 0.5 ? (data.b * 2. - 1.) * depth_range : 0.;
+}
+
+
+bool data_unshaded(vec4 data) {
+	return data.a < 0.5 || (data.r < 0.02 && data.g < 0.02);
+}
+
+
+vec3 data_normal(vec4 data) {
+	vec2 xy = data.rg * 2. - 1.;
+	return vec3(xy, sqrt(max(0., 1. - dot(xy, xy))));
+}
+
+
+vec3 to_srgb(vec3 c) {
+	return mix(1.055 * pow(c, vec3(1. / 2.4)) - 0.055, c * 12.92, lessThan(c, vec3(0.0031308)));
+}
+
+
+vec3 to_linear(vec3 c) {
+	return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThan(c, vec3(0.04045)));
+}
+
+
+// Saturation, palette and posterization applied to a body color
+vec3 stylize(vec3 albedo) {
+	vec3 c = to_srgb(clamp(albedo, 0., 1.));
+	c = clamp(mix(vec3(dot(c, vec3(0.299, 0.587, 0.114))), c, saturation), 0., 1.);
+	if (use_palette) {
+		vec3 best = c;
+		float best_distance = 1e9;
+		int count = textureSize(palette, 0).x;
+		for (int i = 0; i < count; i++) {
+			vec3 candidate = to_srgb(texelFetch(palette, ivec2(i, 0), 0).rgb);
+			vec3 d = (candidate - c) * vec3(0.3, 0.59, 0.11);
+			float distance = dot(d, d);
+			if (distance < best_distance) {
+				best_distance = distance;
+				best = candidate;
+			}
+		}
+		c = best;
+	} else if (color_levels > 1.) {
+		c = floor(c * (color_levels - 1.) + 0.5) / (color_levels - 1.);
+	}
+	return to_linear(c);
+}
+
+
+// Sprite pixel `offset` outline pixels away from the fragment at `uv` (in
+// sprite pixel `px`), an outline pixel being `step` of the UV in screen
+// pixels
+ivec2 outline_texel(vec2 uv, ivec2 px, ivec2 offset, vec2 step, ivec2 size) {
+	if (outline_in_screen_pixels) {
+		return ivec2(floor((uv + vec2(offset) * step) * vec2(size)));
+	}
+	return px + offset;
+}
+
+
+void vertex() {
+	// billboard through the body's origin
+	vec3 origin = MODEL_MATRIX[3].xyz;
+	if (snap_to_pixels) {
+		vec3 right = INV_VIEW_MATRIX[0].xyz;
+		vec3 up = INV_VIEW_MATRIX[1].xyz;
+		vec2 plane = vec2(dot(origin, right), dot(origin, up));
+		vec2 snapped = round(plane * pixels_per_unit) / pixels_per_unit;
+		origin += right * (snapped.x - plane.x) + up * (snapped.y - plane.y);
+	}
+	MODELVIEW_MATRIX = VIEW_MATRIX * mat4(INV_VIEW_MATRIX[0], INV_VIEW_MATRIX[1], INV_VIEW_MATRIX[2], vec4(origin, 1.));
+	MODELVIEW_NORMAL_MATRIX = mat3(1.);
+	vec2 pos = mix(rect.xy, rect.zw, VERTEX.xy + 0.5);
+	UV = vec2(pos.x - rect.x, rect.w - pos.y) / (rect.zw - rect.xy);
+	v_pos = pos;
+	VERTEX = vec3(pos, 0.);
+	NORMAL = vec3(0., 0., 1.);
+}
+
+
+void fragment() {
+	ivec2 size = textureSize(color_texture, 0);
+	ivec2 px = ivec2(floor(UV * vec2(size)));
+	// UV of a screen pixel (the quad faces the camera), before any discard
+	vec2 screen_step = abs(vec2(dFdx(UV).x, dFdy(UV).y));
+	v_cell = vec2(px);
+	vec4 color = fetch(color_texture, px);
+	vec4 data = fetch(data_texture, px);
+	vec3 albedo = vec3(0.);
+	vec3 emission = vec3(0.);
+	vec3 normal = vec3(0., 0., 1.);
+	bool lit = false;
+	float depth = -depth_range;
+	if (color.a <= 0.) {
+		// outline: the nearest body pixel within the outline's width
+		int nearest = outline_width + 1;
+		vec3 body = vec3(0.);
+		for (int y = -outline_width; y <= outline_width; y++) {
+			for (int x = -outline_width; x <= outline_width; x++) {
+				int distance = outline_corners ? max(abs(x), abs(y)) : abs(x) + abs(y);
+				if (distance == 0 || distance > outline_width) {
+					continue;
+				}
+				ivec2 other_px = outline_texel(UV, px, ivec2(x, y), screen_step, size);
+				vec4 other = fetch(color_texture, other_px);
+				if (other.a > OUTLINE_ALPHA) {
+					depth = max(depth, data_depth(fetch(data_texture, other_px)));
+					if (distance < nearest) {
+						nearest = distance;
+						body = other.rgb / other.a;
+					}
+				}
+			}
+		}
+		if (nearest > outline_width) {
+			discard;
+		}
+		vec3 outline = mix(outline_color.rgb, stylize(body) * outline_tint_shade, outline_tint);
+		float alpha = mix(outline_color.a, 1., highlight_color.a);
+		if (!dither(alpha, outline_in_screen_pixels ? FRAGCOORD.xy : vec2(px))) {
+			discard;
+		}
+		emission = mix(outline, highlight_color.rgb, highlight_color.a);
+	} else {
+		if (alpha_dither ? !dither(color.a, vec2(px)) : color.a < 0.5) {
+			discard;
+		}
+		// transparent surfaces were blended over the empty background
+		albedo = color.rgb / color.a;
+		depth = data_depth(data);
+		lit = !data_unshaded(data);
+		if (lit) {
+			normal = data_normal(data);
+		}
+		bool silhouette = false;
+		bool behind_edge = false;
+		bool convex = false;
+		for (int i = 0; i < 4; i++) {
+			if (fetch(color_texture, px + NEIGHBOURS[i]).a <= 0.) {
+				silhouette = true;
+				continue;
+			}
+			vec4 other = fetch(data_texture, px + NEIGHBOURS[i]);
+			float other_depth = data_depth(other);
+			if (other_depth - depth > depth_edge) {
+				// see below
+			} else if (lit && !data_unshaded(other) && abs(other_depth - depth) <= depth_edge) {
+				vec3 other_normal = data_normal(other);
+				// the edge is drawn on the face turned more to the camera
+				convex = convex || (dot(normal, other_normal) < 1. - normal_edge && normal.z >= other_normal.z);
+			}
+		}
+		// behind a closer neighbour (one outline pixel away)
+		for (int i = 0; i < 4; i++) {
+			ivec2 other_px = outline_texel(UV, px, NEIGHBOURS[i], screen_step, size);
+			if (other_px != px && fetch(color_texture, other_px).a > 0.
+					&& data_depth(fetch(data_texture, other_px)) - depth > depth_edge) {
+				behind_edge = true;
+			}
+		}
+		if (behind_edge) {
+			albedo *= 1. - inner_outline;
+		} else if (convex) {
+			albedo = min(albedo * (1. + edge_highlight), vec3(1.));
+		}
+		albedo = stylize(albedo);
+		if (rim_color.a > 0. && fetch(color_texture, px + rim_direction).a <= 0.) {
+			emission += rim_color.rgb * rim_color.a;
+		}
+		if (lit) {
+			emission += albedo * self_light;
+		}
+		float rim = silhouette ? highlight_rim : 0.;
+		float light = highlight_fill * (1. + sin(TIME * highlight_pulse_speed) * highlight_pulse) + rim;
+		// perceived brightness to the linear light being added
+		light *= light * highlight_color.a;
+		emission += mix(highlight_color.rgb, vec3(1.), silhouette ? highlight_whiten : 0.) * light;
+	}
+	if (lit) {
+		ALBEDO = albedo;
+	} else {
+		ALBEDO = vec3(0.);
+		emission += albedo;
+	}
+	EMISSION = emission;
+	NORMAL = normal;
+	vec3 surface = VERTEX + vec3(0., 0., depth);
+	if (pixel_light) {
+		vec2 center = vec2(
+			rect.x + (float(px.x) + 0.5) / pixels_per_unit,
+			rect.w - (float(px.y) + 0.5) / pixels_per_unit);
+		LIGHT_VERTEX = VERTEX + vec3(center - v_pos, depth);
+	} else {
+		LIGHT_VERTEX = surface;
+	}
+	vec4 clip = PROJECTION_MATRIX * vec4(surface + vec3(0., 0., depth_bias), 1.);
+	DEPTH = clip.z / clip.w;
+}
+
+
+void light() {
+	float light = clamp(dot(NORMAL, LIGHT), 0., 1.) * mix(1., ATTENUATION, shadow_strength);
+	if (light_steps > 0.) {
+		light = light_dither ? dithered_steps(light, light_steps, v_cell) : floor(light * light_steps + 0.5) / light_steps;
+	}
+	vec3 shade = use_light_ramp ? texture(light_ramp, vec2(light, 0.5)).rgb : vec3(light);
+	DIFFUSE_LIGHT += shade * LIGHT_COLOR / PI;
+}

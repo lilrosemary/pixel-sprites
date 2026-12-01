@@ -1,0 +1,27 @@
+[package]
+name = "pixel_sprites"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+description = "Pixel sprites Godot addon: 3D bodies drawn as lit pixel art sprites"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# api-4-5: lowest Godot version the addon needs (Texture2DRD,
+# texture_get_data_async), runs in any newer Godot too
+godot = { version = "0.5.6", features = ["api-4-5", "register-docs"] }
+
+# The game loads the dev build in the editor and debug exports: dependencies
+# optimized (gdext's FFI glue), own code at O1 so it still rebuilds fast.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# exported games don't need symbols
+[profile.release]
+strip = "symbols"

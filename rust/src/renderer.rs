@@ -1,0 +1,669 @@
+//! [`PixelSpriteRenderer`]: draws chosen bodies as pixel art sprites.
+
+use std::collections::HashMap;
+
+use godot::classes::notify::NodeNotification;
+use godot::classes::{INode, Input, InputEvent, InputEventMouse, InputEventMouseMotion, Node3D, Texture2D};
+use godot::prelude::*;
+
+use crate::cache::{CacheRef, MAX_OUTLINE_WIDTH, Settings, SpriteCache};
+use crate::sprite::{PixelSprite, is_class};
+
+/// Draws 3D bodies as pixel art: adds a [PixelSprite] to every target under
+/// its parent ([member target_class], [member target_group]), also to those
+/// added later, removing the renderer draws their meshes again. Sprites of a
+/// rotated camera or animated bodies are rendered again only every
+/// [member update_interval] (all at once unless staggered; sprites out of
+/// view wait until they may be seen), so animations look like frames of
+/// pixel art. Every setting can be changed while running.
+///
+/// Sprites are rendered at [member pixels_per_unit] with white ambient light
+/// only and lit in the world: the quad writes the body's depth and light
+/// position, so it's lit, shadowed and intersects the world like the meshes.
+/// The look adds an outline, darkens pixels behind depth edges, lightens
+/// convex edges and posterizes light and colors.
+///
+/// Also hovers the target whose sprite is under the mouse
+/// ([signal PixelSprite.hovered]), sprites are picked by their pixels
+/// ([method PixelSprite.intersect_ray]), not by collision shapes.
+#[derive(GodotClass)]
+#[class(init, base=Node)]
+pub struct PixelSpriteRenderer {
+    base: Base<Node>,
+
+    /// Nodes of this class (native or `class_name`, including subclasses)
+    /// under the renderer's parent are drawn as sprites.
+    #[export]
+    target_class: StringName,
+
+    /// Nodes in this group under the renderer's parent are drawn as sprites
+    /// too.
+    #[export]
+    #[init(val = StringName::from("pixel_sprite"))]
+    target_group: StringName,
+
+    /// Nodes of these classes under a target (and their children) aren't
+    /// part of its body, e.g. effects played on it. Top level nodes never
+    /// are.
+    #[export]
+    excluded_classes: PackedStringArray,
+
+    /// Hover the target whose sprite is the nearest under the mouse.
+    #[export]
+    #[init(val = true)]
+    hover: bool,
+
+    /// Seconds between updates of sprites after the camera rotated or a body
+    /// animated.
+    #[export]
+    #[init(val = 0.7)]
+    update_interval: f64,
+
+    /// Part of [member update_interval] the updates of sprites are spread
+    /// over (by target), 0 = all at once.
+    #[export(range = (0., 1.))]
+    update_stagger: f64,
+
+    /// Seconds a sprite nobody shows is kept, so alternating frames of an
+    /// animation aren't rendered again.
+    #[export]
+    #[init(val = 5.)]
+    keep_time: f64,
+
+    /// Resolution of sprites: pixels per world unit.
+    #[export_group(name = "Rendering")]
+    #[export(range = (1., 128., 1., or_greater))]
+    #[init(val = 32.)]
+    pixels_per_unit: f64,
+
+    /// Number of directions around a body its sprites are drawn from (like
+    /// sprite sheets with 8 directions), 0 = exactly from the camera.
+    #[export(range = (0., 64.))]
+    view_angles: i32,
+
+    /// Move sprites by whole pixels on a grid fixed in the world.
+    #[export]
+    snap_to_pixels: bool,
+
+    /// Dither semi-transparent surfaces, otherwise cut them at a half.
+    #[export]
+    #[init(val = true)]
+    alpha_dither: bool,
+
+    /// World units the written depth is moved toward the camera, so feet
+    /// aren't hidden by the ground they stand on.
+    #[export]
+    #[init(val = 0.03)]
+    depth_bias: f64,
+
+    /// Alpha below 1 dithers the outline.
+    #[export_group(name = "Outline")]
+    #[export]
+    #[init(val = Color::BLACK)]
+    outline_color: Color,
+
+    /// Pixels (of the screen or the sprite, see
+    /// [member outline_in_screen_pixels]), 0 = no outline.
+    #[export(range = (0., 3.))]
+    #[init(val = 1)]
+    outline_width: i32,
+
+    /// Outline and inner outline (depth edges) widths are in pixels of the
+    /// screen instead of the sprite, so they're as thin as the screen allows
+    /// at any zoom and sprite resolution.
+    #[export]
+    #[init(val = true)]
+    outline_in_screen_pixels: bool,
+
+    /// Whether pixels diagonal to the body are outlined (square instead of
+    /// rounded outline).
+    #[export]
+    outline_corners: bool,
+
+    /// Outline colored by the body next to it instead of
+    /// [member outline_color] (selective outline).
+    #[export(range = (0., 1.))]
+    outline_tint: f64,
+
+    /// Brightness of the tinted outline relative to the body.
+    #[export(range = (0., 1.))]
+    #[init(val = 0.35)]
+    outline_tint_shade: f64,
+
+    /// How much pixels behind a depth edge inside a body are darkened.
+    #[export_group(name = "Edges")]
+    #[export(range = (0., 1.))]
+    #[init(val = 0.5)]
+    inner_outline: f64,
+
+    /// Depth difference (world units) of neighbouring pixels being an edge.
+    #[export]
+    #[init(val = 0.12)]
+    depth_edge: f64,
+
+    /// How much convex edges between faces are lightened (relative to their
+    /// color).
+    #[export(range = (0., 2.))]
+    #[init(val = 0.5)]
+    edge_highlight: f64,
+
+    /// Difference of normals (1 - dot) of neighbouring pixels being a convex
+    /// edge.
+    #[export(range = (0., 1.))]
+    #[init(val = 0.3)]
+    normal_edge: f64,
+
+    /// Light levels on sprites, 0 = smooth light.
+    #[export_group(name = "Light")]
+    #[export(range = (0., 8.))]
+    #[init(val = 3)]
+    light_steps: i32,
+
+    /// Dither between the light levels instead of hard bands.
+    #[export]
+    light_dither: bool,
+
+    /// Light a whole sprite pixel the same (shadow edges follow sprite
+    /// pixels).
+    #[export]
+    #[init(val = true)]
+    pixel_light: bool,
+
+    /// How much shadows darken sprites.
+    #[export(range = (0., 1.))]
+    #[init(val = 1.)]
+    shadow_strength: f64,
+
+    /// Maps the light level (0 to 1, after [member light_steps]) to a light
+    /// color, e.g. a GradientTexture1D going from blue shadows to warm light.
+    #[export]
+    light_ramp: Option<Gd<Texture2D>>,
+
+    /// The body's own color added regardless of light (readable in the
+    /// dark).
+    #[export(range = (0., 1.))]
+    self_light: f64,
+
+    /// Light added on the body's edge facing [member rim_direction], alpha
+    /// is the strength.
+    #[export]
+    #[init(val = Color::from_rgba(1., 1., 1., 0.))]
+    rim_color: Color,
+
+    /// Side of the rim light in sprite pixels (y down, e.g. (-1, -1) = top
+    /// left).
+    #[export]
+    #[init(val = Vector2i::new(0, -1))]
+    rim_direction: Vector2i,
+
+    #[export_group(name = "Color")]
+    #[export(range = (0., 2.))]
+    #[init(val = 1.)]
+    saturation: f64,
+
+    /// Levels of each color channel, 0 = no posterization.
+    #[export(range = (0., 32.))]
+    color_levels: i32,
+
+    /// Colors are snapped to the nearest color of the first row of this
+    /// image (instead of [member color_levels]).
+    #[export]
+    palette: Option<Gd<Texture2D>>,
+
+    /// Light over the whole highlighted body, see
+    /// [method PixelSprite.set_highlight].
+    #[export_group(name = "Highlight")]
+    #[export(range = (0., 1.))]
+    #[init(val = 0.25)]
+    highlight_fill: f64,
+
+    /// Light along the highlighted body's silhouette.
+    #[export(range = (0., 1.))]
+    #[init(val = 0.75)]
+    highlight_rim: f64,
+
+    /// Part of the highlight light that pulses.
+    #[export(range = (0., 1.))]
+    #[init(val = 0.35)]
+    highlight_pulse: f64,
+
+    #[export]
+    #[init(val = 4.)]
+    highlight_pulse_speed: f64,
+
+    /// How much the silhouette light is lightened toward white.
+    #[export(range = (0., 1.))]
+    #[init(val = 0.5)]
+    highlight_whiten: f64,
+
+    cache: Option<CacheRef>,
+
+    /// Sprites by their targets.
+    sprites: HashMap<InstanceId, Gd<PixelSprite>>,
+
+    /// Seconds the renderer runs, updates of sprites are scheduled by it.
+    time: f64,
+
+    /// Last update_interval slot each sprite was updated in.
+    update_slots: HashMap<InstanceId, i64>,
+
+    /// Mouse position over the scene, None when it's over the GUI or outside.
+    mouse_position: Option<Vector2>,
+
+    hovered: Option<Gd<PixelSprite>>,
+
+    /// Whether settings changed since they were passed to the cache.
+    settings_dirty: bool,
+
+    /// Target class and group the sprites were added for.
+    targets: Option<(StringName, StringName)>,
+}
+
+#[godot_api]
+impl PixelSpriteRenderer {
+    /// Sprite drawing given node, null if it isn't drawn as a sprite.
+    #[func]
+    pub fn get_sprite(&self, target: Gd<Node3D>) -> Option<Gd<PixelSprite>> {
+        self.sprites
+            .get(&target.instance_id())
+            .filter(|sprite| sprite.is_instance_valid())
+            .cloned()
+    }
+
+    /// All sprites the renderer added.
+    #[func]
+    pub fn get_sprites(&self) -> Array<Gd<PixelSprite>> {
+        self.sprites
+            .values()
+            .filter(|s| s.is_instance_valid())
+            .cloned()
+            .collect()
+    }
+
+    /// The target hovered by the mouse, null if none is.
+    #[func]
+    pub fn get_hovered(&self) -> Option<Gd<Node3D>> {
+        self.hovered
+            .as_ref()
+            .filter(|sprite| sprite.is_instance_valid())
+            .and_then(|sprite| sprite.bind().get_target())
+    }
+
+    /// Number of rendered sprites in the cache (shown or kept).
+    #[func]
+    pub fn get_cached_sprite_count(&self) -> i64 {
+        self.cache.as_ref().map_or(0, |cache| cache.borrow().len() as i64)
+    }
+
+    /// Whether the node is drawn by the renderer when it's under its parent.
+    #[func]
+    pub fn is_target(&self, node: Gd<Node>) -> bool {
+        (!self.target_group.is_empty() && node.is_in_group(&self.target_group)) || is_class(&node, &self.target_class)
+    }
+
+    #[func]
+    fn _on_node_added(&mut self, node: Gd<Node>) {
+        if self.base().is_ancestor_of(&node) {
+            // own atlas viewports
+            return;
+        }
+        let under_parent = self
+            .base()
+            .get_parent()
+            .is_some_and(|parent| parent.is_ancestor_of(&node));
+        if under_parent && self.is_target(node.clone()) {
+            if let Ok(target) = node.try_cast::<Node3D>() {
+                self.attach_deferred(vec![target]);
+            }
+        } else {
+            self._invalidate_geometry(node);
+        }
+    }
+
+    /// Let the sprite of the target the node was added under or removed from
+    /// scan its meshes again.
+    #[func]
+    fn _invalidate_geometry(&mut self, node: Gd<Node>) {
+        if node.clone().try_cast::<PixelSprite>().is_ok() || self.sprites.is_empty() {
+            return;
+        }
+        let mut parent = node.get_parent();
+        while let Some(current) = parent {
+            if let Some(sprite) = self.sprites.get_mut(&current.instance_id()) {
+                if sprite.is_instance_valid() {
+                    sprite.bind_mut().invalidate_geometry();
+                }
+                return;
+            }
+            parent = current.get_parent();
+        }
+    }
+}
+
+#[godot_api]
+impl INode for PixelSpriteRenderer {
+    fn ready(&mut self) {
+        let cache = SpriteCache::create(self.settings());
+        let viewports = cache.borrow().viewports();
+        self.cache = Some(cache);
+        self.apply_settings();
+        let this = self.to_gd();
+        let mut tree = self.base().get_tree();
+        tree.connect("node_added", &Callable::from_object_method(&this, "_on_node_added"));
+        tree.connect(
+            "node_removed",
+            &Callable::from_object_method(&this, "_invalidate_geometry"),
+        );
+        let targets = self.find_targets();
+        let mut base = self.base_mut();
+        for viewport in viewports {
+            base.add_child(&viewport);
+        }
+        drop(base);
+        self.attach_deferred(targets);
+    }
+
+    fn exit_tree(&mut self) {
+        let this = self.to_gd();
+        let mut tree = self.base().get_tree();
+        for (signal, method) in [
+            ("node_added", "_on_node_added"),
+            ("node_removed", "_invalidate_geometry"),
+        ] {
+            let callable = Callable::from_object_method(&this, method);
+            if tree.is_connected(signal, &callable) {
+                tree.disconnect(signal, &callable);
+            }
+        }
+        let sprites: Vec<Gd<PixelSprite>> = self.sprites.drain().map(|(_, sprite)| sprite).collect();
+        self.update_slots.clear();
+        let hovered = self.hovered.take();
+        let viewports = self.cache.take().map(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.shutdown();
+            cache.viewports()
+        });
+        let mut base = self.base_mut();
+        // set up again if it enters the tree again
+        base.request_ready();
+        for mut viewport in viewports.into_iter().flatten() {
+            viewport.queue_free();
+        }
+        if let Some(hovered) = hovered.filter(|sprite| sprite.is_instance_valid()) {
+            hovered.signals().hovered().emit(false);
+        }
+        for mut sprite in sprites {
+            if sprite.is_instance_valid() {
+                sprite.queue_free();
+            }
+        }
+    }
+
+    fn process(&mut self, delta: f64) {
+        if self.settings_dirty {
+            self.apply_settings();
+        }
+        self.time += delta;
+        self.sprites
+            .retain(|_, sprite| sprite.is_instance_valid() && sprite.is_inside_tree());
+        let ids: Vec<InstanceId> = self.sprites.keys().copied().collect();
+        self.update_slots.retain(|id, _| ids.contains(id));
+        let camera = self.base().get_viewport().and_then(|v| v.get_camera_3d());
+        let frustum: Array<Plane> = camera.as_ref().map(|c| c.get_frustum()).unwrap_or_default();
+        let mut due = Vec::new();
+        for (id, sprite) in &self.sprites {
+            // updated once it may be seen again
+            if !sprite.bind().is_in_view(frustum.clone()) {
+                continue;
+            }
+            let slot = (self.time / self.update_interval.max(0.001) + phase(*id) * self.update_stagger).floor() as i64;
+            if self.update_slots.get(id) != Some(&slot) {
+                self.update_slots.insert(*id, slot);
+                due.push(sprite.clone());
+            }
+        }
+        let hovered = self.find_hovered();
+        let previous = std::mem::replace(&mut self.hovered, hovered.clone());
+        if let Some(cache) = self.cache.clone() {
+            cache.borrow_mut().process(delta);
+        }
+        // sprites may call back into the tree (and the renderer) from here
+        let _base = self.base_mut();
+        for mut sprite in due {
+            sprite.bind_mut().update_sprite();
+        }
+        if previous != hovered {
+            if let Some(previous) = previous.filter(|sprite| sprite.is_instance_valid()) {
+                previous.signals().hovered().emit(false);
+            }
+            if let Some(hovered) = hovered {
+                hovered.signals().hovered().emit(true);
+            }
+        }
+    }
+
+    fn input(&mut self, event: Gd<InputEvent>) {
+        if event.try_cast::<InputEventMouseMotion>().is_ok() {
+            // over the scene again in unhandled_input unless the GUI takes it
+            self.mouse_position = None;
+        }
+    }
+
+    fn unhandled_input(&mut self, event: Gd<InputEvent>) {
+        if let Ok(mouse) = event.try_cast::<InputEventMouse>() {
+            self.mouse_position = Some(mouse.get_position());
+        }
+    }
+
+    fn on_notification(&mut self, what: NodeNotification) {
+        if what == NodeNotification::WM_MOUSE_EXIT {
+            self.mouse_position = None;
+        }
+    }
+
+    fn on_set(&mut self, _property: StringName, _value: Variant) -> bool {
+        // the setting itself is stored by the default setter
+        self.settings_dirty = true;
+        false
+    }
+}
+
+impl PixelSpriteRenderer {
+    fn settings(&self) -> Settings {
+        Settings {
+            pixels_per_unit: self.pixels_per_unit as f32,
+            view_angles: self.view_angles.max(0),
+            outline_width: self.outline_width.clamp(0, MAX_OUTLINE_WIDTH),
+            outline_corners: self.outline_corners,
+            outline_in_screen_pixels: self.outline_in_screen_pixels,
+            snap_to_pixels: self.snap_to_pixels,
+            keep_time: self.keep_time,
+            excluded_classes: self.excluded_classes.as_slice().iter().map(StringName::from).collect(),
+        }
+    }
+
+    /// Pass the settings to the cache and the look to its sprites.
+    fn apply_settings(&mut self) {
+        self.settings_dirty = false;
+        let Some(cache) = self.cache.clone() else {
+            return;
+        };
+        let settings = self.settings();
+        let excluded_changed = cache.borrow().settings.excluded_classes != settings.excluded_classes;
+        let targets = (self.target_class.clone(), self.target_group.clone());
+        let retarget = self.targets.as_ref().is_some_and(|last| *last != targets);
+        self.targets = Some(targets);
+        let style: Vec<(StringName, Variant)> = vec![
+            ("snap_to_pixels".into(), self.snap_to_pixels.to_variant()),
+            ("alpha_dither".into(), self.alpha_dither.to_variant()),
+            ("depth_bias".into(), self.depth_bias.to_variant()),
+            ("outline_color".into(), self.outline_color.to_variant()),
+            ("outline_width".into(), settings.outline_width.to_variant()),
+            ("outline_corners".into(), self.outline_corners.to_variant()),
+            (
+                "outline_in_screen_pixels".into(),
+                self.outline_in_screen_pixels.to_variant(),
+            ),
+            ("outline_tint".into(), self.outline_tint.to_variant()),
+            ("outline_tint_shade".into(), self.outline_tint_shade.to_variant()),
+            ("inner_outline".into(), self.inner_outline.to_variant()),
+            ("depth_edge".into(), self.depth_edge.to_variant()),
+            ("edge_highlight".into(), self.edge_highlight.to_variant()),
+            ("normal_edge".into(), self.normal_edge.to_variant()),
+            ("light_steps".into(), (self.light_steps as f64).to_variant()),
+            ("light_dither".into(), self.light_dither.to_variant()),
+            ("pixel_light".into(), self.pixel_light.to_variant()),
+            ("shadow_strength".into(), self.shadow_strength.to_variant()),
+            ("light_ramp".into(), self.light_ramp.to_variant()),
+            ("use_light_ramp".into(), self.light_ramp.is_some().to_variant()),
+            ("self_light".into(), self.self_light.to_variant()),
+            ("rim_color".into(), self.rim_color.to_variant()),
+            ("rim_direction".into(), self.rim_direction.to_variant()),
+            ("saturation".into(), self.saturation.to_variant()),
+            ("color_levels".into(), (self.color_levels as f64).to_variant()),
+            ("palette".into(), self.palette.to_variant()),
+            ("use_palette".into(), self.palette.is_some().to_variant()),
+            ("highlight_fill".into(), self.highlight_fill.to_variant()),
+            ("highlight_rim".into(), self.highlight_rim.to_variant()),
+            ("highlight_pulse".into(), self.highlight_pulse.to_variant()),
+            ("highlight_pulse_speed".into(), self.highlight_pulse_speed.to_variant()),
+            ("highlight_whiten".into(), self.highlight_whiten.to_variant()),
+        ];
+        let mut cache = cache.borrow_mut();
+        cache.settings = settings;
+        cache.set_style(style);
+        drop(cache);
+        if excluded_changed {
+            for sprite in self.sprites.values_mut() {
+                if sprite.is_instance_valid() {
+                    sprite.bind_mut().invalidate_geometry();
+                }
+            }
+        }
+        if retarget {
+            self.retarget();
+        }
+    }
+
+    /// Attach sprites to the targets at the end of the frame (adding
+    /// children may be blocked now).
+    fn attach_deferred(&self, targets: Vec<Gd<Node3D>>) {
+        if targets.is_empty() {
+            return;
+        }
+        let this = self.to_gd();
+        Callable::from_fn("PixelSpriteRenderer.attach", move |_| {
+            if !this.is_instance_valid() {
+                return;
+            }
+            let mut renderer = this.clone();
+            let mut renderer = renderer.bind_mut();
+            for target in targets.iter().filter(|target| target.is_instance_valid()) {
+                renderer.attach(target.clone());
+            }
+        })
+        .call_deferred(&[]);
+    }
+
+    /// Remove sprites of nodes no longer targets, add them to new ones
+    /// (target_class or target_group changed).
+    fn retarget(&mut self) {
+        let stale: Vec<InstanceId> = self
+            .sprites
+            .iter()
+            .filter(|(_, sprite)| {
+                !sprite.is_instance_valid()
+                    || !sprite
+                        .bind()
+                        .get_target()
+                        .is_some_and(|target| self.is_target(target.upcast()))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let mut removed = Vec::new();
+        for id in stale {
+            if let Some(sprite) = self.sprites.remove(&id) {
+                removed.push(sprite);
+            }
+        }
+        let targets = self.find_targets();
+        self.attach_deferred(targets);
+        let _base = self.base_mut();
+        for mut sprite in removed.into_iter().filter(|sprite| sprite.is_instance_valid()) {
+            sprite.queue_free();
+        }
+    }
+
+    /// Targets under the renderer's parent.
+    fn find_targets(&self) -> Vec<Gd<Node3D>> {
+        let mut out = Vec::new();
+        if let Some(parent) = self.base().get_parent() {
+            self.collect_targets(&parent, &mut out);
+        }
+        out
+    }
+
+    fn collect_targets(&self, node: &Gd<Node>, out: &mut Vec<Gd<Node3D>>) {
+        for child in node.get_children().iter_shared() {
+            if child == self.to_gd().upcast::<Node>() {
+                continue;
+            }
+            if self.is_target(child.clone())
+                && let Ok(target) = child.clone().try_cast::<Node3D>()
+            {
+                out.push(target);
+            }
+            self.collect_targets(&child, out);
+        }
+    }
+
+    /// Add a sprite to the target, or take over the one it has.
+    fn attach(&mut self, mut target: Gd<Node3D>) {
+        let Some(cache) = self.cache.clone() else {
+            return;
+        };
+        if !target.is_inside_tree() {
+            return;
+        }
+        let existing = target
+            .get_children()
+            .iter_shared()
+            .find_map(|child| child.try_cast::<PixelSprite>().ok());
+        if let Some(sprite) = existing {
+            self.sprites.insert(target.instance_id(), sprite);
+            return;
+        }
+        let sprite = PixelSprite::create(cache);
+        self.sprites.insert(target.instance_id(), sprite.clone());
+        let _base = self.base_mut();
+        target.add_child(&sprite);
+    }
+
+    /// The sprite nearest under the mouse.
+    fn find_hovered(&mut self) -> Option<Gd<PixelSprite>> {
+        if !self.hover || Input::singleton().is_emulating_touch_from_mouse() {
+            return None;
+        }
+        let position = self.mouse_position?;
+        let camera = self.base().get_viewport()?.get_camera_3d()?;
+        let origin = camera.project_ray_origin(position);
+        let direction = camera.project_ray_normal(position);
+        let mut nearest = f64::INFINITY;
+        let mut hovered = None;
+        for sprite in self.sprites.values_mut() {
+            let distance = sprite.bind_mut().intersect_ray(origin, direction);
+            if distance < nearest {
+                nearest = distance;
+                hovered = Some(sprite.clone());
+            }
+        }
+        hovered
+    }
+}
+
+/// Fraction of update_interval the sprite's updates are delayed by when
+/// staggered, fixed per target.
+fn phase(id: InstanceId) -> f64 {
+    let hash = (id.to_i64() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54;
+    hash as f64 / 1024.
+}

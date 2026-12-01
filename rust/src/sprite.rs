@@ -1,0 +1,570 @@
+//! [`PixelSprite`]: pixel art sprite drawing a body instead of its meshes.
+
+use std::collections::HashMap;
+use std::f32::consts::TAU;
+
+use godot::builtin::math::ApproxEq;
+use godot::classes::camera_3d::KeepAspect;
+use godot::classes::geometry_instance_3d::ShadowCastingSetting;
+use godot::classes::{CsgShape3D, GeometryInstance3D, INode3D, Material, Mesh, MeshInstance3D, Node3D, Script};
+use godot::prelude::*;
+
+use crate::cache::{CacheRef, EntryRef, Part, Pose};
+
+/// Pixel art sprite drawing its parent's body instead of its meshes, added
+/// by [PixelSpriteRenderer]: a camera facing quad through the parent's
+/// origin showing the body rendered by the renderer. The meshes stay (they
+/// may animate) but aren't drawn, the shadow is cast by the cached shadow
+/// mesh of the shown sprite's pose, so it changes with the sprite.
+///
+/// The body is every [MeshInstance3D] and root [CSGShape3D] under the parent,
+/// except under top level nodes and nodes of
+/// [member PixelSpriteRenderer.excluded_classes].
+///
+/// The sprite is rendered again when the pose changes: on the parent's own
+/// rotation at once, on camera rotation or animation of the body only when
+/// [method update_sprite] is called (the renderer calls it periodically), so
+/// animations are stepped like frames of pixel art and the old sprite turns
+/// with the camera meanwhile. [method update_sprite] is cheap while nothing
+/// the sprite depends on changed.
+#[derive(GodotClass)]
+#[class(init, base=Node3D)]
+pub struct PixelSprite {
+    base: Base<Node3D>,
+
+    /// The body drawn (the parent).
+    target: Option<Gd<Node3D>>,
+
+    cache: Option<CacheRef>,
+
+    quad: Option<Gd<MeshInstance3D>>,
+
+    /// Casts the shadow of the shown sprite's pose.
+    shadow: Option<Gd<MeshInstance3D>>,
+
+    shown: Option<EntryRef>,
+
+    /// Entry being rendered to be shown next.
+    pending: Option<EntryRef>,
+
+    /// Last shown entry having images for picking, used until the shown one
+    /// gets them.
+    picked: Option<EntryRef>,
+
+    /// Meshes making up the body, scanned again once nodes were added or
+    /// removed under the parent ([method invalidate_geometry]).
+    geometry: Vec<Gd<GeometryInstance3D>>,
+
+    geometry_valid: bool,
+
+    /// State the last pose was captured in, see [`PixelSprite::state`].
+    state: Option<State>,
+
+    /// Original render layers of the body's meshes (hidden by clearing them,
+    /// they still animate) by their instance IDs (the meshes may be freed
+    /// meanwhile).
+    original_layers: HashMap<InstanceId, u32>,
+
+    /// The parent's rotation in the last captured pose.
+    pose_basis: Basis,
+
+    /// Whether the pose couldn't be captured yet (meshes not built).
+    #[init(val = true)]
+    needs_update: bool,
+
+    highlight: Color,
+}
+
+/// What a sprite depends on: the camera's rotation relative to the body,
+/// sprite settings and the shown meshes with their transforms relative to
+/// the body, materials and meshes. Compared exactly.
+#[derive(PartialEq)]
+struct State {
+    camera: Basis,
+    pixels_per_unit: f32,
+    view_angles: i32,
+    parts: Vec<(InstanceId, Transform3D, Option<InstanceId>, Option<InstanceId>)>,
+}
+
+#[godot_api]
+impl PixelSprite {
+    /// Emitted when the mouse starts or stops hovering the sprite's pixels
+    /// (the nearest sprite under the mouse is hovered, see
+    /// [member PixelSpriteRenderer.hover]).
+    #[signal]
+    pub fn hovered(hover: bool);
+
+    /// The body drawn by the sprite (its parent), null outside the tree.
+    #[func]
+    pub fn get_target(&self) -> Option<Gd<Node3D>> {
+        self.target.clone()
+    }
+
+    /// Capture the current pose and show its sprite (once rendered) if it
+    /// differs from the shown one.
+    #[func]
+    pub fn update_sprite(&mut self) {
+        let Some(cache) = self.cache.clone() else {
+            return;
+        };
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        let state = self.state();
+        if !self.needs_update && state.is_some() && state == self.state {
+            return;
+        }
+        let Some(pose) = self.capture_pose() else {
+            self.needs_update = true;
+            return;
+        };
+        self.needs_update = false;
+        self.state = state;
+        self.pose_basis = target.get_global_basis();
+        let mut cache = cache.borrow_mut();
+        if let Some(pending) = self.pending.take() {
+            cache.release(&pending);
+        }
+        let pending = cache.retain(pose);
+        drop(cache);
+        if self
+            .shown
+            .as_ref()
+            .is_some_and(|shown| std::rc::Rc::ptr_eq(shown, &pending))
+        {
+            // back to the shown pose
+            if let Some(cache) = &self.cache {
+                cache.borrow_mut().release(&pending);
+            }
+            return;
+        }
+        self.pending = Some(pending);
+        self.show_pending_if_ready();
+    }
+
+    /// Scan the body's meshes again on the next update (nodes under the
+    /// parent were added or removed).
+    #[func]
+    pub fn invalidate_geometry(&mut self) {
+        self.geometry_valid = false;
+    }
+
+    /// Highlight the body in given color, its alpha being the strength
+    /// (light over the body, its silhouette and outline, see the renderer's
+    /// highlight settings). Transparent color removes it.
+    #[func]
+    pub fn set_highlight(&mut self, color: Color) {
+        self.highlight = color;
+        if let Some(quad) = &mut self.quad {
+            quad.set_instance_shader_parameter("highlight_color", &color.to_variant());
+        }
+    }
+
+    #[func]
+    pub fn get_highlight(&self) -> Color {
+        self.highlight
+    }
+
+    /// Distance along the ray (of the viewport's camera) to the pixel of the
+    /// sprite it crosses, INF if it misses the sprite. Picks the body pixel
+    /// perfect, outline included.
+    #[func]
+    pub fn intersect_ray(&mut self, origin: Vector3, direction: Vector3) -> f64 {
+        self.intersect(origin, direction).map_or(f64::INFINITY, f64::from)
+    }
+
+    /// Whether the sprite may be seen: visible and within the frustum planes
+    /// of the camera ([method Camera3D.get_frustum]). True until it shows a
+    /// sprite.
+    #[func]
+    pub fn is_in_view(&self, frustum: Array<Plane>) -> bool {
+        let Some(shown) = &self.shown else {
+            return true;
+        };
+        if !self.base().is_visible_in_tree() {
+            return false;
+        }
+        let radius = shown.borrow().radius();
+        let position = self.base().get_global_position();
+        frustum.iter_shared().all(|plane| plane.distance_to(position) <= radius)
+    }
+}
+
+#[godot_api]
+impl INode3D for PixelSprite {
+    fn enter_tree(&mut self) {
+        let target = self.base().get_parent().and_then(|p| p.try_cast::<Node3D>().ok());
+        if target.is_none() {
+            godot_error!("PixelSprite must be a child of a Node3D");
+        }
+        self.target = target;
+        if self.quad.is_none() {
+            self.create_children();
+        }
+    }
+
+    fn exit_tree(&mut self) {
+        for (id, layers) in self.original_layers.drain() {
+            if let Ok(mut geometry) = Gd::<GeometryInstance3D>::try_from_instance_id(id) {
+                geometry.set_layer_mask(layers);
+            }
+        }
+        if let Some(shadow) = &mut self.shadow {
+            shadow.set_mesh(Gd::<Mesh>::null_arg());
+        }
+        self.geometry.clear();
+        self.geometry_valid = false;
+        self.state = None;
+        if let Some(cache) = &self.cache {
+            let mut cache = cache.borrow_mut();
+            for entry in [self.pending.take(), self.shown.take()].into_iter().flatten() {
+                cache.release(&entry);
+            }
+        }
+        self.picked = None;
+        if let Some(quad) = &mut self.quad {
+            quad.set_visible(false);
+        }
+        self.needs_update = true;
+        self.target = None;
+    }
+
+    fn process(&mut self, _delta: f64) {
+        self.show_pending_if_ready();
+        let Some(target) = &self.target else {
+            return;
+        };
+        if self.needs_update || !target.get_global_basis().approx_eq(&self.pose_basis) {
+            self.update_sprite();
+        }
+    }
+}
+
+impl PixelSprite {
+    /// Sprite rendered by given cache.
+    pub fn create(cache: CacheRef) -> Gd<Self> {
+        let mut sprite = Self::new_alloc();
+        sprite.set_name("PixelSprite");
+        {
+            let mut this = sprite.bind_mut();
+            this.cache = Some(cache);
+            this.create_children();
+        }
+        sprite
+    }
+
+    fn create_children(&mut self) {
+        let mut quad = MeshInstance3D::new_alloc();
+        if let Some(cache) = &self.cache {
+            quad.set_mesh(&cache.borrow().quad_mesh);
+        }
+        quad.set_cast_shadows_setting(ShadowCastingSetting::OFF);
+        quad.set_visible(false);
+        quad.set_instance_shader_parameter("highlight_color", &self.highlight.to_variant());
+        let mut shadow = MeshInstance3D::new_alloc();
+        shadow.set_cast_shadows_setting(ShadowCastingSetting::SHADOWS_ONLY);
+        self.quad = Some(quad.clone());
+        self.shadow = Some(shadow.clone());
+        let mut base = self.base_mut();
+        base.add_child(&quad);
+        base.add_child(&shadow);
+    }
+
+    fn show_pending_if_ready(&mut self) {
+        if !self.pending.as_ref().is_some_and(|pending| pending.borrow().is_ready) {
+            return;
+        }
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        if let (Some(shown), Some(cache)) = (self.shown.take(), &self.cache) {
+            cache.borrow_mut().release(&shown);
+        }
+        {
+            let entry = pending.borrow();
+            if let Some(quad) = &mut self.quad {
+                match &entry.material {
+                    Some(material) => quad.set_material_override(material),
+                    None => quad.set_material_override(Gd::<Material>::null_arg()),
+                }
+                quad.set_custom_aabb(entry.aabb());
+                quad.set_visible(true);
+            }
+            if let Some(shadow) = &mut self.shadow {
+                match &entry.shadow_mesh {
+                    Some(mesh) => shadow.set_mesh(mesh),
+                    None => shadow.set_mesh(Gd::<Mesh>::null_arg()),
+                }
+            }
+        }
+        self.shown = Some(pending);
+    }
+
+    fn intersect(&mut self, origin: Vector3, _direction: Vector3) -> Option<f32> {
+        let shown = self.shown.clone()?;
+        if !self.base().is_visible_in_tree() {
+            return None;
+        }
+        if shown.borrow().has_images() {
+            self.picked = Some(shown);
+        }
+        let picked = self.picked.clone()?;
+        let picked = picked.borrow();
+        let settings = self.cache.as_ref()?.borrow().settings.clone();
+        let viewport = self.base().get_viewport()?;
+        let camera = viewport.get_camera_3d()?;
+        // the pixel under the ray decides, as the shader does at its center
+        let render_size = viewport.get_texture()?.get_size();
+        let to_render = render_size / viewport.get_visible_rect().size;
+        let screen = ((camera.unproject_position(origin) * to_render).floor() + Vector2::new(0.5, 0.5)) / to_render;
+        let origin = camera.project_ray_origin(screen);
+        let direction = camera.project_ray_normal(screen);
+        let view = camera.get_global_basis().orthonormalized();
+        let (right, up, back) = (view.col_a(), view.col_b(), view.col_c());
+        let facing = direction.dot(back);
+        if facing.abs() < 1e-5 {
+            return None;
+        }
+        let mut center = self.base().get_global_position();
+        if settings.snap_to_pixels {
+            // as the shader moves the quad
+            let ppu = picked.pixels_per_unit;
+            let plane = Vector2::new(center.dot(right), center.dot(up));
+            let on_grid = (plane * ppu).round() / ppu;
+            center += right * (on_grid.x - plane.x) + up * (on_grid.y - plane.y);
+        }
+        let distance = (center - origin).dot(back) / facing;
+        let offset = origin + direction * distance - center;
+        let mut outline_step = 1. / picked.pixels_per_unit;
+        if settings.outline_in_screen_pixels {
+            // world units of a screen pixel of the orthogonal camera
+            let pixels = if camera.get_keep_aspect_mode() == KeepAspect::HEIGHT {
+                render_size.y
+            } else {
+                render_size.x
+            };
+            outline_step = camera.get_size() / pixels;
+        }
+        let depth = picked.depth_at(
+            Vector2::new(offset.dot(right), offset.dot(up)),
+            settings.outline_width,
+            settings.outline_corners,
+            outline_step,
+        )?;
+        Some(distance - depth / facing.abs())
+    }
+
+    /// The body as seen by the camera now, None if it can't be captured yet.
+    fn capture_pose(&mut self) -> Option<Pose> {
+        let target = self.target.clone()?;
+        let camera = self.base().get_viewport()?.get_camera_3d()?;
+        let settings = self.cache.as_ref()?.borrow().settings.clone();
+        let mut camera_basis = (target.get_global_basis().inverse() * camera.get_global_basis()).orthonormalized();
+        if settings.view_angles > 0 {
+            // rotate the view around the body to the nearest of the directions
+            let z = camera_basis.col_c();
+            let yaw = z.x.atan2(z.z);
+            let angle = TAU / settings.view_angles as f32;
+            camera_basis = Basis::from_axis_angle(Vector3::UP, (yaw / angle).round() * angle - yaw) * camera_basis;
+        }
+        let mut parts = Vec::new();
+        for geometry in self.geometry() {
+            if !self.is_shown(&geometry) {
+                continue;
+            }
+            let mut surface_materials = Vec::new();
+            let mesh = if let Ok(csg) = geometry.clone().try_cast::<CsgShape3D>() {
+                let meshes = csg.get_meshes();
+                if meshes.len() < 2 {
+                    // built later in the frame
+                    return None;
+                }
+                meshes.get(1).and_then(|m| m.try_to::<Gd<Mesh>>().ok())
+            } else if let Ok(instance) = geometry.clone().try_cast::<MeshInstance3D>() {
+                let mesh = instance.get_mesh();
+                if let Some(mesh) = &mesh {
+                    for i in 0..mesh.get_surface_count() {
+                        surface_materials.push(instance.get_surface_override_material(i));
+                    }
+                }
+                mesh
+            } else {
+                None
+            };
+            let Some(mesh) = mesh else {
+                continue;
+            };
+            parts.push(Part {
+                mesh,
+                transform: self.relative_transform(&geometry.clone().upcast()),
+                material_override: geometry.get_material_override(),
+                surface_materials,
+                casts_shadow: geometry.get_cast_shadows_setting() != ShadowCastingSetting::OFF,
+            });
+        }
+        let path = target.get_scene_file_path();
+        let source = if path.is_empty() {
+            target.instance_id().to_string()
+        } else {
+            path.to_string()
+        };
+        Some(Pose::new(source, settings.pixels_per_unit, camera_basis, parts))
+    }
+
+    /// What the sprite depends on now, None without a camera.
+    fn state(&mut self) -> Option<State> {
+        let target = self.target.clone()?;
+        let camera = self.base().get_viewport()?.get_camera_3d()?;
+        let (pixels_per_unit, view_angles) = {
+            let cache = self.cache.as_ref()?.borrow();
+            (cache.settings.pixels_per_unit, cache.settings.view_angles)
+        };
+        let mut parts = Vec::new();
+        for geometry in self.geometry() {
+            if self.is_shown(&geometry) {
+                let mesh = geometry
+                    .clone()
+                    .try_cast::<MeshInstance3D>()
+                    .ok()
+                    .and_then(|instance| instance.get_mesh())
+                    .map(|mesh| mesh.instance_id());
+                parts.push((
+                    geometry.instance_id(),
+                    self.relative_transform(&geometry.clone().upcast()),
+                    geometry.get_material_override().map(|m| m.instance_id()),
+                    mesh,
+                ));
+            }
+        }
+        Some(State {
+            camera: target.get_global_basis().inverse() * camera.get_global_basis(),
+            pixels_per_unit,
+            view_angles,
+            parts,
+        })
+    }
+
+    /// The body's drawn meshes, scanned again if invalidated. They're hidden
+    /// from then on (the sprite and its shadow mesh draw them).
+    fn geometry(&mut self) -> Vec<Gd<GeometryInstance3D>> {
+        if !self.geometry_valid {
+            self.geometry_valid = true;
+            self.geometry.clear();
+            let excluded = self
+                .cache
+                .as_ref()
+                .map(|cache| cache.borrow().settings.excluded_classes.clone())
+                .unwrap_or_default();
+            if let Some(target) = self.target.clone() {
+                let mut found = Vec::new();
+                find_geometry(&target.upcast(), &excluded, &mut found);
+                // meshes no longer part of the body are drawn again
+                let ids: Vec<InstanceId> = found.iter().map(|geometry| geometry.instance_id()).collect();
+                self.original_layers.retain(|id, layers| {
+                    if ids.contains(id) {
+                        return true;
+                    }
+                    if let Ok(mut geometry) = Gd::<GeometryInstance3D>::try_from_instance_id(*id) {
+                        geometry.set_layer_mask(*layers);
+                    }
+                    false
+                });
+                for mut geometry in found {
+                    let id = geometry.instance_id();
+                    self.original_layers.entry(id).or_insert_with(|| {
+                        let layers = geometry.get_layer_mask();
+                        geometry.set_layer_mask(0);
+                        layers
+                    });
+                    self.geometry.push(geometry);
+                }
+            }
+        }
+        self.geometry.retain(|geometry| geometry.is_instance_valid());
+        self.geometry.clone()
+    }
+
+    /// Transform of a node under the body relative to it. Composed of local
+    /// transforms, so it stays exactly the same while the body moves.
+    fn relative_transform(&self, node: &Gd<Node3D>) -> Transform3D {
+        let Some(target) = &self.target else {
+            return node.get_transform();
+        };
+        let mut relative = node.get_transform();
+        let mut parent = node.get_parent();
+        while let Some(current) = parent {
+            if current == target.clone().upcast::<Node>() {
+                return relative;
+            }
+            match current.clone().try_cast::<Node3D>() {
+                Ok(node_3d) => relative = node_3d.get_transform() * relative,
+                Err(_) => break,
+            }
+            parent = current.get_parent();
+        }
+        target.get_global_transform().affine_inverse() * node.get_global_transform()
+    }
+
+    /// Whether the geometry and all its parents up to the body are visible
+    /// (the body itself may be hidden until it appears).
+    fn is_shown(&self, geometry: &Gd<GeometryInstance3D>) -> bool {
+        let target = self.target.clone().map(|t| t.upcast::<Node>());
+        let mut node: Option<Gd<Node>> = Some(geometry.clone().upcast());
+        while let Some(current) = node {
+            if Some(&current) == target.as_ref() {
+                break;
+            }
+            if let Ok(node_3d) = current.clone().try_cast::<Node3D>()
+                && !node_3d.is_visible()
+            {
+                return false;
+            }
+            node = current.get_parent();
+        }
+        true
+    }
+}
+
+/// Meshes making up the body under `node`: mesh instances and root CSG
+/// shapes, skipping sprites, top level nodes and excluded classes.
+fn find_geometry(node: &Gd<Node>, excluded: &[StringName], out: &mut Vec<Gd<GeometryInstance3D>>) {
+    for child in node.get_children().iter_shared() {
+        if child.clone().try_cast::<PixelSprite>().is_ok() {
+            continue;
+        }
+        if child
+            .clone()
+            .try_cast::<Node3D>()
+            .is_ok_and(|n| n.is_set_as_top_level())
+        {
+            continue;
+        }
+        if excluded.iter().any(|class| is_class(&child, class)) {
+            continue;
+        }
+        if let Ok(csg) = child.clone().try_cast::<CsgShape3D>() {
+            if csg.is_root_shape() {
+                out.push(csg.upcast());
+            }
+        } else if let Ok(instance) = child.clone().try_cast::<MeshInstance3D>() {
+            out.push(instance.upcast());
+        }
+        find_geometry(&child, excluded, out);
+    }
+}
+
+/// Whether the node is of given class: a native class or a global script
+/// class (`class_name`), including base classes.
+pub fn is_class(node: &Gd<Node>, class: &StringName) -> bool {
+    if class.is_empty() {
+        return false;
+    }
+    let mut script: Option<Gd<Script>> = node.get_script();
+    while let Some(current) = script {
+        if current.get_global_name() == *class {
+            return true;
+        }
+        script = current.get_base_script();
+    }
+    node.is_class(&class.to_string())
+}

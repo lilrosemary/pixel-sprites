@@ -1,0 +1,1004 @@
+//! Rendering and caching of sprites: poses of bodies rendered into pixel art
+//! sprites, kept while they're shown, so bodies of the same scene in the same
+//! pose relative to the camera share one sprite.
+//!
+//! A sprite is rendered once, at `pixels_per_unit`, into two images: colors
+//! of the body lit by white ambient light only (the sprite is lit in the
+//! world) and data (see `pixel_sprite_data.gdshader`). All sprites requested
+//! in a frame are rendered at once into an atlas by a pair of persistent
+//! SubViewports - each body turned so the fixed camera sees it as its pose's
+//! camera would. The sprites are then copied on the GPU into their own
+//! textures used by their materials (Texture2DRD), nothing waits for the GPU:
+//! images for picking are downloaded asynchronously. Without a
+//! RenderingDevice usable from the main thread (Compatibility renderer,
+//! separate render thread) the atlas is read back instead.
+//!
+//! Each sprite also gets a shadow mesh: the pose's meshes merged into one
+//! ArrayMesh, cached by the meshes alone (any camera rotation), drawn instead
+//! of the body's meshes so the shadow changes with the sprite.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use godot::builtin::RustCallable;
+use godot::builtin::{Callable, Rid};
+use godot::classes::base_material_3d::{ShadingMode, Transparency};
+use godot::classes::camera_3d::{KeepAspect, ProjectionType};
+use godot::classes::environment::{AmbientSource, ReflectionSource, ToneMapper};
+use godot::classes::geometry_instance_3d::ShadowCastingSetting;
+use godot::classes::image::Format;
+use godot::classes::mesh::PrimitiveType;
+use godot::classes::rendering_device::{DataFormat, TextureUsageBits};
+use godot::classes::sub_viewport::UpdateMode;
+use godot::classes::viewport::{Msaa, ScreenSpaceAa};
+use godot::classes::{
+    ArrayMesh, BaseMaterial3D, Camera3D, Environment, ImageTexture, Material, Mesh, MeshInstance3D, PointMesh,
+    QuadMesh, RdTextureFormat, RdTextureView, RenderingDevice, RenderingServer, Shader, ShaderMaterial, SubViewport,
+    SurfaceTool, Texture2D, Texture2Drd, Time, World3D,
+};
+use godot::prelude::*;
+
+pub const SPRITE_SHADER_PATH: &str = "res://addons/pixel_sprites/pixel_sprite.gdshader";
+
+pub const DATA_SHADER_PATH: &str = "res://addons/pixel_sprites/pixel_sprite_data.gdshader";
+
+/// Empty pixels around the body (room for the widest outline).
+const MARGIN: i32 = 4;
+
+/// Widest outline in pixels.
+pub const MAX_OUTLINE_WIDTH: i32 = 3;
+
+/// Biggest size of a sprite in pixels.
+const MAX_SIZE: i32 = 512;
+
+/// Opacity of a neighbouring pixel making an empty pixel an outline (keep in
+/// sync with the shader).
+const OUTLINE_ALPHA: f32 = 0.5;
+
+/// Width of the atlas in pixels (wider for a wider sprite).
+const ATLAS_WIDTH: i32 = 1024;
+
+/// Biggest height of the atlas, sprites not fitting are rendered in the next
+/// frame.
+const MAX_ATLAS_HEIGHT: i32 = 2048;
+
+/// The atlas grows by this many pixels (and never shrinks), so it isn't
+/// allocated again for every frame.
+const ATLAS_STEP: i32 = 64;
+
+/// Empty pixels between sprites in the atlas.
+const ATLAS_GAP: i32 = 1;
+
+/// Seconds between checks for expired sprites.
+const CLEANUP_INTERVAL: f64 = 0.5;
+
+pub type CacheRef = Rc<RefCell<SpriteCache>>;
+
+pub type EntryRef = Rc<RefCell<Entry>>;
+
+/// Settings of the renderer the cache and its sprites read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub pixels_per_unit: f32,
+    pub view_angles: i32,
+    pub outline_width: i32,
+    pub outline_corners: bool,
+    pub outline_in_screen_pixels: bool,
+    pub snap_to_pixels: bool,
+    /// Seconds a sprite nobody shows is kept.
+    pub keep_time: f64,
+    /// Nodes of these classes (and their children) aren't part of a body.
+    pub excluded_classes: Vec<StringName>,
+}
+
+/// Identifies poses with the same meshes in the same place, whatever the
+/// camera.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ShadowKey {
+    source: String,
+    pixels_per_unit: u32,
+    values: Vec<i32>,
+}
+
+/// Equal for poses rendered the same.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PoseKey {
+    shadow: ShadowKey,
+    view: Vec<i32>,
+}
+
+/// Mesh making up a body in a pose.
+pub struct Part {
+    pub mesh: Gd<Mesh>,
+    /// Relative to the body's origin.
+    pub transform: Transform3D,
+    pub material_override: Option<Gd<Material>>,
+    /// Surface override materials (None = mesh's own).
+    pub surface_materials: Vec<Option<Gd<Material>>>,
+    /// Whether the mesh casts a shadow (as it was set up).
+    pub casts_shadow: bool,
+}
+
+impl Part {
+    /// Material the surface is drawn with.
+    fn material(&self, surface: i32) -> Option<Gd<Material>> {
+        self.material_override
+            .clone()
+            .or_else(|| self.surface_materials.get(surface as usize).cloned().flatten())
+            .or_else(|| self.mesh.surface_get_material(surface))
+    }
+
+    /// What the data pass draws for the surface, by its material.
+    fn data_kind(&self, surface: i32) -> DataKind {
+        if let Some(base) = self.material(surface).and_then(|m| m.try_cast::<BaseMaterial3D>().ok()) {
+            let transparency = base.get_transparency();
+            if transparency == Transparency::ALPHA || transparency == Transparency::ALPHA_DEPTH_PRE_PASS {
+                return DataKind::Skip;
+            }
+            if base.get_shading_mode() == ShadingMode::UNSHADED {
+                return DataKind::Unshaded;
+            }
+        }
+        DataKind::Lit
+    }
+}
+
+/// What a body looks like from the camera: its visible meshes relative to
+/// the body's origin and the camera's rotation relative to it.
+pub struct Pose {
+    pub key: PoseKey,
+    /// Camera's rotation in the body's space.
+    pub camera_basis: Basis,
+    pub parts: Vec<Part>,
+}
+
+impl Pose {
+    /// `source` identifies the body (its scene), positions are rounded to
+    /// pixels of given size.
+    pub fn new(source: String, pixels_per_unit: f32, camera_basis: Basis, parts: Vec<Part>) -> Self {
+        let mut values = Vec::new();
+        for part in &parts {
+            values.push(part.casts_shadow as i32);
+            append_basis(&mut values, part.transform.basis, 64.);
+            let origin = part.transform.origin;
+            for axis in [origin.x, origin.y, origin.z] {
+                values.push((axis * pixels_per_unit).round() as i32);
+            }
+        }
+        let mut view = Vec::new();
+        append_basis(&mut view, camera_basis, 256.);
+        let shadow = ShadowKey {
+            source,
+            pixels_per_unit: pixels_per_unit.to_bits(),
+            values,
+        };
+        Self {
+            key: PoseKey { shadow, view },
+            camera_basis,
+            parts,
+        }
+    }
+}
+
+fn append_basis(values: &mut Vec<i32>, basis: Basis, precision: f32) {
+    for axis in [basis.col_a(), basis.col_b(), basis.col_c()] {
+        for v in [axis.x, axis.y, axis.z] {
+            values.push((v * precision).round() as i32);
+        }
+    }
+}
+
+/// Rendered sprite of a pose.
+pub struct Entry {
+    pub is_ready: bool,
+    /// Number of sprites showing it (or waiting for it).
+    users: i32,
+    /// Time (seconds) since nobody shows it.
+    unused_since: f64,
+    /// Image on the camera facing quad through the body's origin: position
+    /// and size in world units, y up.
+    pub rect: Rect2,
+    /// Biggest distance of the body from its origin along the view.
+    pub depth_range: f32,
+    /// Resolution it was rendered in.
+    pub pixels_per_unit: f32,
+    /// Size in pixels.
+    size: Vector2i,
+    /// Textures of the sprite owned on the GPU path.
+    color_rd: Rid,
+    data_rd: Rid,
+    pub material: Option<Gd<ShaderMaterial>>,
+    textures: Vec<Gd<Texture2D>>,
+    /// Casts the shadow of the pose, see [`SpriteCache::shadow_mesh`].
+    pub shadow_mesh: Option<Gd<ArrayMesh>>,
+    /// RGBA8 pixels of the textures for picking, downloaded a few frames
+    /// after the sprite is ready.
+    color_image: Option<Vec<u8>>,
+    data_image: Option<Vec<u8>>,
+}
+
+impl Default for Entry {
+    fn default() -> Self {
+        Self {
+            is_ready: false,
+            users: 0,
+            unused_since: 0.,
+            rect: Rect2::default(),
+            depth_range: 0.,
+            pixels_per_unit: 0.,
+            size: Vector2i::ZERO,
+            color_rd: Rid::Invalid,
+            data_rd: Rid::Invalid,
+            material: None,
+            textures: Vec::new(),
+            shadow_mesh: None,
+            color_image: None,
+            data_image: None,
+        }
+    }
+}
+
+impl Entry {
+    /// Whether the images for picking were downloaded.
+    pub fn has_images(&self) -> bool {
+        self.color_image.is_some() && self.data_image.is_some()
+    }
+
+    /// Radius of a sphere around the body's origin containing the quad in
+    /// any rotation.
+    pub fn radius(&self) -> f32 {
+        let low = self.rect.position.abs().length();
+        let high = self.rect.end().abs().length();
+        low.max(high).max(self.depth_range)
+    }
+
+    /// Bounding box of the quad around the body's origin in any rotation.
+    pub fn aabb(&self) -> Aabb {
+        let extent = self.radius();
+        Aabb::new(-Vector3::ONE * extent, Vector3::ONE * extent * 2.)
+    }
+
+    /// Depth (toward the camera from the body's origin) of the sprite's pixel
+    /// at given point on the quad (x right, y up, relative to the origin).
+    /// Pixels of an outline of given width and shape count, an outline pixel
+    /// being `outline_step` world units. None where the sprite is empty or
+    /// its images weren't downloaded yet.
+    pub fn depth_at(
+        &self,
+        point: Vector2,
+        outline_width: i32,
+        outline_corners: bool,
+        outline_step: f32,
+    ) -> Option<f32> {
+        if !self.has_images() {
+            return None;
+        }
+        let reach = outline_width as f32 * outline_step;
+        if !self.rect.grow(reach).contains_point(point) {
+            return None;
+        }
+        let px = self.pixel(point);
+        if self.alpha(px) > 0. {
+            return Some(self.depth(px));
+        }
+        let mut depth: Option<f32> = None;
+        for y in -outline_width..=outline_width {
+            for x in -outline_width..=outline_width {
+                let distance = if outline_corners {
+                    x.abs().max(y.abs())
+                } else {
+                    x.abs() + y.abs()
+                };
+                if distance == 0 || distance > outline_width {
+                    continue;
+                }
+                let other_px = self.pixel(point + Vector2::new(x as f32, -y as f32) * outline_step);
+                if self.alpha(other_px) > OUTLINE_ALPHA {
+                    let other = self.depth(other_px);
+                    if depth.is_none_or(|d| other > d) {
+                        depth = Some(other);
+                    }
+                }
+            }
+        }
+        depth
+    }
+
+    /// Pixel of the images at given point on the quad.
+    fn pixel(&self, point: Vector2) -> Vector2i {
+        Vector2i::new(
+            ((point.x - self.rect.position.x) * self.pixels_per_unit).floor() as i32,
+            ((self.rect.end().y - point.y) * self.pixels_per_unit).floor() as i32,
+        )
+    }
+
+    /// RGBA bytes of a pixel of an image, transparent outside.
+    fn texel(&self, image: &[u8], px: Vector2i) -> [u8; 4] {
+        if px.x < 0 || px.y < 0 || px.x >= self.size.x || px.y >= self.size.y {
+            return [0; 4];
+        }
+        let i = ((px.y * self.size.x + px.x) * 4) as usize;
+        image.get(i..i + 4).map_or([0; 4], |t| [t[0], t[1], t[2], t[3]])
+    }
+
+    fn alpha(&self, px: Vector2i) -> f32 {
+        self.color_image
+            .as_deref()
+            .map_or(0., |image| self.texel(image, px)[3] as f32 / 255.)
+    }
+
+    fn depth(&self, px: Vector2i) -> f32 {
+        let data = self.data_image.as_deref().map_or([0; 4], |image| self.texel(image, px));
+        if data[3] as f32 / 255. > 0.5 {
+            (data[2] as f32 / 255. * 2. - 1.) * self.depth_range
+        } else {
+            0.
+        }
+    }
+}
+
+/// Sprite waiting for or being rendered in an atlas pass.
+struct Job {
+    entry: EntryRef,
+    pose: Pose,
+    /// Size of the sprite in pixels.
+    size: Vector2i,
+    /// Top left pixel of the sprite in the atlas.
+    slot: Vector2i,
+}
+
+/// What the data pass draws for a surface.
+#[derive(Clone, Copy)]
+enum DataKind {
+    Lit = 0,
+    Unshaded = 1,
+    Skip = 2,
+}
+
+/// Image downloaded for picking: entry, whether it's the data image, RGBA8
+/// pixels.
+type Download = (Weak<RefCell<Entry>>, bool, Vec<u8>);
+
+/// Renders and keeps sprites, owned by the renderer and shared with its
+/// sprites.
+pub struct SpriteCache {
+    pub settings: Settings,
+    /// Shader parameters set on every sprite (its look), see
+    /// [`SpriteCache::set_style`].
+    style: Vec<(StringName, Variant)>,
+    entries: HashMap<PoseKey, EntryRef>,
+    /// Shadow meshes by the poses' shadow keys, kept while something uses
+    /// them.
+    shadow_meshes: HashMap<ShadowKey, Option<Gd<ArrayMesh>>>,
+    sprite_shader: Gd<Shader>,
+    /// Data pass materials by [`DataKind`].
+    data_materials: Vec<Gd<ShaderMaterial>>,
+    color_viewport: Gd<SubViewport>,
+    data_viewport: Gd<SubViewport>,
+    /// Instances of the atlas pass being drawn.
+    instances: Vec<Gd<MeshInstance3D>>,
+    /// Sprites waiting for the next atlas pass.
+    queue: Vec<Job>,
+    /// Sprites of the atlas pass being drawn this frame.
+    rendering: Vec<Job>,
+    /// Whether the next atlas pass is already scheduled.
+    scheduled: bool,
+    /// Seconds until expired sprites are freed next time.
+    until_cleanup: f64,
+    /// Whether sprites are copied on the GPU (otherwise read back).
+    gpu_copy: bool,
+    downloads: Rc<RefCell<Vec<Download>>>,
+    /// Shared by all sprites.
+    pub quad_mesh: Gd<QuadMesh>,
+    this: Weak<RefCell<SpriteCache>>,
+    post_draw: Option<Callable>,
+}
+
+impl SpriteCache {
+    /// Cache rendering with given settings, its viewports must be added to
+    /// the tree (see [`SpriteCache::viewports`]).
+    pub fn create(settings: Settings) -> CacheRef {
+        let mut environment = Environment::new_gd();
+        environment.set_ambient_source(AmbientSource::COLOR);
+        environment.set_ambient_light_color(Color::WHITE);
+        environment.set_ambient_light_energy(1.);
+        environment.set_reflection_source(ReflectionSource::DISABLED);
+        environment.set_tonemapper(ToneMapper::LINEAR);
+        let data_shader = load::<Shader>(DATA_SHADER_PATH);
+        let data_materials = [DataKind::Lit, DataKind::Unshaded, DataKind::Skip]
+            .iter()
+            .map(|kind| {
+                let mut material = ShaderMaterial::new_gd();
+                material.set_shader(&data_shader);
+                material.set_shader_parameter("kind", &(*kind as i32).to_variant());
+                material
+            })
+            .collect();
+        let cache = Rc::new_cyclic(|this| {
+            RefCell::new(Self {
+                settings,
+                style: Vec::new(),
+                entries: HashMap::new(),
+                shadow_meshes: HashMap::new(),
+                sprite_shader: load::<Shader>(SPRITE_SHADER_PATH),
+                data_materials,
+                color_viewport: create_viewport(&environment),
+                data_viewport: create_viewport(&environment),
+                instances: Vec::new(),
+                queue: Vec::new(),
+                rendering: Vec::new(),
+                scheduled: false,
+                until_cleanup: 0.,
+                gpu_copy: renders_on_this_thread(),
+                downloads: Rc::default(),
+                quad_mesh: QuadMesh::new_gd(),
+                this: this.clone(),
+                post_draw: None,
+            })
+        });
+        let weak = Rc::downgrade(&cache);
+        let post_draw = Callable::from_fn("PixelSpriteCache.post_draw", move |_| {
+            if let Some(cache) = weak.upgrade() {
+                cache.borrow_mut().on_frame_post_draw();
+            }
+        });
+        RenderingServer::singleton().connect("frame_post_draw", &post_draw);
+        cache.borrow_mut().post_draw = Some(post_draw);
+        cache
+    }
+
+    /// Atlas viewports to be added to the tree.
+    pub fn viewports(&self) -> [Gd<SubViewport>; 2] {
+        [self.color_viewport.clone(), self.data_viewport.clone()]
+    }
+
+    /// Number of cached sprites.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Sprite of given pose, rendered first if it isn't cached. Kept until
+    /// released as many times.
+    pub fn retain(&mut self, pose: Pose) -> EntryRef {
+        let entry = match self.entries.get(&pose.key) {
+            Some(entry) => entry.clone(),
+            None => {
+                let entry = Rc::new(RefCell::new(Entry {
+                    shadow_mesh: self.shadow_mesh(&pose),
+                    ..Default::default()
+                }));
+                self.entries.insert(pose.key.clone(), entry.clone());
+                self.queue.push(Job {
+                    entry: entry.clone(),
+                    pose,
+                    size: Vector2i::ZERO,
+                    slot: Vector2i::ZERO,
+                });
+                self.schedule();
+                entry
+            }
+        };
+        entry.borrow_mut().users += 1;
+        entry
+    }
+
+    pub fn release(&mut self, entry: &EntryRef) {
+        let mut entry = entry.borrow_mut();
+        entry.users -= 1;
+        if entry.users == 0 {
+            entry.unused_since = now();
+        }
+    }
+
+    /// Change shader parameters of all sprites, also those already rendered.
+    pub fn set_style(&mut self, style: Vec<(StringName, Variant)>) {
+        self.style = style;
+        for entry in self.entries.values() {
+            if let Some(material) = entry.borrow().material.clone() {
+                self.apply_style(material);
+            }
+        }
+    }
+
+    /// Free expired sprites, store downloaded images.
+    pub fn process(&mut self, delta: f64) {
+        let downloads = std::mem::take(&mut *self.downloads.borrow_mut());
+        for (entry, is_data, data) in downloads {
+            if let Some(entry) = entry.upgrade() {
+                let mut entry = entry.borrow_mut();
+                if is_data {
+                    entry.data_image = Some(data);
+                } else {
+                    entry.color_image = Some(data);
+                }
+            }
+        }
+        self.until_cleanup -= delta;
+        if self.until_cleanup > 0. {
+            return;
+        }
+        self.until_cleanup = CLEANUP_INTERVAL;
+        let now = now();
+        let keep_time = self.settings.keep_time;
+        let expired: Vec<PoseKey> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                let entry = entry.borrow();
+                entry.users <= 0 && entry.is_ready && now - entry.unused_since > keep_time
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired {
+            if let Some(entry) = self.entries.remove(&key) {
+                self.free_textures(&mut entry.borrow_mut());
+            }
+        }
+        // referenced only here
+        self.shadow_meshes
+            .retain(|_, mesh| mesh.as_ref().is_some_and(|mesh| mesh.get_reference_count() > 1));
+    }
+
+    /// Free everything on the GPU and stop rendering.
+    pub fn shutdown(&mut self) {
+        if let Some(post_draw) = self.post_draw.take() {
+            RenderingServer::singleton().disconnect("frame_post_draw", &post_draw);
+        }
+        let entries: Vec<EntryRef> = self.entries.drain().map(|(_, entry)| entry).collect();
+        for entry in entries {
+            self.free_textures(&mut entry.borrow_mut());
+        }
+        self.queue.clear();
+        self.rendering.clear();
+        self.clear_instances();
+    }
+
+    /// Shadow mesh of the pose, merged from its meshes casting shadows (one
+    /// surface per material) if it isn't cached. None without such meshes.
+    fn shadow_mesh(&mut self, pose: &Pose) -> Option<Gd<ArrayMesh>> {
+        if let Some(mesh) = self.shadow_meshes.get(&pose.key.shadow) {
+            return mesh.clone();
+        }
+        let mut tools: Vec<(Option<Gd<Material>>, Gd<SurfaceTool>)> = Vec::new();
+        for part in pose.parts.iter().filter(|part| part.casts_shadow) {
+            if part.mesh.clone().try_cast::<PointMesh>().is_ok() {
+                continue;
+            }
+            let array_mesh = part.mesh.clone().try_cast::<ArrayMesh>().ok();
+            for i in 0..part.mesh.get_surface_count() {
+                if array_mesh
+                    .as_ref()
+                    .is_some_and(|m| m.surface_get_primitive_type(i) != PrimitiveType::TRIANGLES)
+                {
+                    continue;
+                }
+                let material = part.material(i);
+                let index = match tools.iter().position(|(m, _)| *m == material) {
+                    Some(index) => index,
+                    None => {
+                        tools.push((material, SurfaceTool::new_gd()));
+                        tools.len() - 1
+                    }
+                };
+                tools[index].1.append_from(&part.mesh, i, part.transform);
+            }
+        }
+        // surfaces without a material last
+        tools.sort_by_key(|(material, _)| material.is_none());
+        let mesh = (!tools.is_empty()).then(|| {
+            let mut mesh = ArrayMesh::new_gd();
+            for (material, mut tool) in tools {
+                tool.commit_ex().existing(&mesh).done();
+                if let Some(material) = material {
+                    let surface = mesh.get_surface_count() - 1;
+                    mesh.surface_set_material(surface, &material);
+                }
+            }
+            mesh
+        });
+        self.shadow_meshes.insert(pose.key.shadow.clone(), mesh.clone());
+        mesh
+    }
+
+    /// Render the queue in this frame (at the end of its processing).
+    fn schedule(&mut self) {
+        if self.scheduled {
+            return;
+        }
+        self.scheduled = true;
+        let weak = self.this.clone();
+        Callable::from_fn("PixelSpriteCache.render_queue", move |_| {
+            if let Some(cache) = weak.upgrade() {
+                cache.borrow_mut().render_queue();
+            }
+        })
+        .call_deferred(&[]);
+    }
+
+    /// Lay out the queued sprites in the atlas and set up its viewports to
+    /// render them once.
+    fn render_queue(&mut self) {
+        self.scheduled = false;
+        if !self.rendering.is_empty() || !self.color_viewport.is_inside_tree() {
+            // scheduled again once the atlas being drawn is read
+            return;
+        }
+        let mut jobs = std::mem::take(&mut self.queue);
+        let ppu = self.settings.pixels_per_unit;
+        let mut width = ATLAS_WIDTH;
+        let mut depth: f32 = 0.;
+        for job in &mut jobs {
+            measure(job, ppu);
+            width = width.max(job.size.x);
+        }
+        jobs.sort_by_key(|job| std::cmp::Reverse(job.size.y));
+        let mut cursor = Vector2i::ZERO;
+        let mut shelf = 0;
+        for mut job in jobs {
+            if cursor.x + job.size.x > width {
+                cursor = Vector2i::new(0, cursor.y + shelf + ATLAS_GAP);
+                shelf = 0;
+            }
+            if cursor.y + job.size.y > MAX_ATLAS_HEIGHT {
+                self.queue.push(job);
+                continue;
+            }
+            job.slot = cursor;
+            cursor.x += job.size.x + ATLAS_GAP;
+            shelf = shelf.max(job.size.y);
+            depth = depth.max(job.entry.borrow().depth_range);
+            self.rendering.push(job);
+        }
+        if self.rendering.is_empty() {
+            return;
+        }
+        let needed = Vector2::new(width as f32, (cursor.y + shelf) as f32);
+        let size = ((needed / ATLAS_STEP as f32).ceil() * ATLAS_STEP as f32)
+            .to_vector2i()
+            .coord_max(self.color_viewport.get_size());
+        for viewport in self.viewports() {
+            let mut viewport = viewport;
+            viewport.set_size(size);
+            if let Some(mut camera) = viewport.get_camera_3d() {
+                camera.set_size(size.y as f32 / ppu);
+                camera.set_position(Vector3::new(0., 0., depth + 1.));
+                camera.set_far((depth + 1.) * 2.);
+            }
+            viewport.set_update_mode(UpdateMode::ONCE);
+        }
+        let mut instances = Vec::new();
+        for job in &self.rendering {
+            // the sprite's rect onto its slot, the body turned as seen by the
+            // pose's camera
+            let entry = job.entry.borrow();
+            let corner = Vector2::new(
+                job.slot.x as f32 - size.x as f32 / 2.,
+                size.y as f32 / 2. - job.slot.y as f32,
+            ) / ppu;
+            let offset = corner - Vector2::new(entry.rect.position.x, entry.rect.end().y);
+            let place = Transform3D::new(job.pose.camera_basis.inverse(), Vector3::new(offset.x, offset.y, 0.));
+            for part in &job.pose.parts {
+                let mut color = create_instance(part, place);
+                if let Some(material) = &part.material_override {
+                    color.set_material_override(material);
+                }
+                for (i, material) in part.surface_materials.iter().enumerate() {
+                    if let Some(material) = material {
+                        color.set_surface_override_material(i as i32, material);
+                    }
+                }
+                self.color_viewport.add_child(&color);
+                let mut data = create_instance(part, place);
+                for i in 0..part.mesh.get_surface_count() {
+                    let material = &self.data_materials[part.data_kind(i) as usize];
+                    data.set_surface_override_material(i, material);
+                }
+                data.set_instance_shader_parameter("depth_range", &entry.depth_range.to_variant());
+                self.data_viewport.add_child(&data);
+                instances.push(color);
+                instances.push(data);
+            }
+        }
+        self.instances = instances;
+    }
+
+    fn on_frame_post_draw(&mut self) {
+        if self.rendering.is_empty() {
+            return;
+        }
+        let jobs = std::mem::take(&mut self.rendering);
+        if self.gpu_copy {
+            self.copy_sprites(&jobs);
+        } else {
+            self.read_sprites(&jobs);
+        }
+        for job in &jobs {
+            self.finish_sprite(job);
+        }
+        self.clear_instances();
+        if !self.queue.is_empty() {
+            self.schedule();
+        }
+    }
+
+    /// Copy the sprites of an atlas pass on the GPU into their own textures
+    /// and request their images for picking.
+    fn copy_sprites(&mut self, jobs: &[Job]) {
+        let server = RenderingServer::singleton();
+        let Some(mut rd) = server.get_rendering_device() else {
+            return;
+        };
+        let color_source = server.texture_get_rd_texture(self.color_viewport.get_texture().unwrap().get_rid());
+        let data_source = server.texture_get_rd_texture(self.data_viewport.get_texture().unwrap().get_rid());
+        let rgba8 = is_rgba8(&rd, color_source) && is_rgba8(&rd, data_source);
+        if !rgba8 {
+            godot_error!("Atlas isn't RGBA8, pixel sprites can't be picked");
+        }
+        for job in jobs {
+            let color_rd = copy_sprite(&mut rd, color_source, job);
+            let data_rd = copy_sprite(&mut rd, data_source, job);
+            let mut entry = job.entry.borrow_mut();
+            entry.size = job.size;
+            entry.color_rd = color_rd;
+            entry.data_rd = data_rd;
+            let mut textures = Vec::new();
+            for rid in [color_rd, data_rd] {
+                let mut texture = Texture2Drd::new_gd();
+                texture.set_texture_rd_rid(rid);
+                textures.push(texture.upcast());
+            }
+            entry.textures = textures;
+            drop(entry);
+            if rgba8 {
+                for (rid, is_data) in [(color_rd, false), (data_rd, true)] {
+                    let downloads = self.downloads.clone();
+                    let weak = Rc::downgrade(&job.entry);
+                    let callback = Callable::from_fn("PixelSpriteCache.downloaded", move |args| {
+                        if let Some(data) = args.first().and_then(|a| a.try_to::<PackedByteArray>().ok()) {
+                            downloads.borrow_mut().push((weak.clone(), is_data, data.to_vec()));
+                        }
+                    });
+                    rd.texture_get_data_async(rid, 0, &callback);
+                }
+            }
+        }
+    }
+
+    /// Read the atlas back and cut the sprites of an atlas pass out of it
+    /// (CPU path).
+    fn read_sprites(&mut self, jobs: &[Job]) {
+        let read = |viewport: &Gd<SubViewport>| {
+            let mut image = viewport.get_texture().and_then(|t| t.get_image())?;
+            image.convert(Format::RGBA8);
+            Some(image)
+        };
+        let (Some(color), Some(data)) = (read(&self.color_viewport), read(&self.data_viewport)) else {
+            godot_error!("Pixel sprite atlas couldn't be read");
+            return;
+        };
+        for job in jobs {
+            let rect = Rect2i::new(job.slot, job.size);
+            let mut entry = job.entry.borrow_mut();
+            entry.size = job.size;
+            let mut textures = Vec::new();
+            for (image, is_data) in [(&color, false), (&data, true)] {
+                let Some(region) = image.get_region(rect) else {
+                    continue;
+                };
+                if is_data {
+                    entry.data_image = Some(region.get_data().to_vec());
+                } else {
+                    entry.color_image = Some(region.get_data().to_vec());
+                }
+                if let Some(texture) = ImageTexture::create_from_image(&region) {
+                    textures.push(texture.upcast());
+                }
+            }
+            entry.textures = textures;
+        }
+    }
+
+    /// Create the material of a copied sprite, it's shown from now on.
+    fn finish_sprite(&mut self, job: &Job) {
+        let mut entry = job.entry.borrow_mut();
+        let [color, data] = entry.textures.as_slice() else {
+            return;
+        };
+        let rect = entry.rect;
+        let mut material = ShaderMaterial::new_gd();
+        material.set_shader(&self.sprite_shader);
+        material.set_shader_parameter("color_texture", &color.to_variant());
+        material.set_shader_parameter("data_texture", &data.to_variant());
+        let rect = Vector4::new(rect.position.x, rect.position.y, rect.end().x, rect.end().y);
+        material.set_shader_parameter("rect", &rect.to_variant());
+        material.set_shader_parameter("depth_range", &entry.depth_range.to_variant());
+        material.set_shader_parameter("pixels_per_unit", &entry.pixels_per_unit.to_variant());
+        self.apply_style(material.clone());
+        entry.material = Some(material);
+        entry.is_ready = true;
+    }
+
+    /// Free the sprite's GPU textures, its images stay for picking.
+    fn free_textures(&mut self, entry: &mut Entry) {
+        entry.material = None;
+        for texture in entry.textures.drain(..) {
+            if let Ok(mut texture) = texture.try_cast::<Texture2Drd>() {
+                texture.set_texture_rd_rid(Rid::Invalid);
+            }
+        }
+        if let Some(mut rd) = RenderingServer::singleton().get_rendering_device() {
+            for rid in [entry.color_rd, entry.data_rd] {
+                if rid.is_valid() {
+                    rd.free_rid(rid);
+                }
+            }
+        }
+        entry.color_rd = Rid::Invalid;
+        entry.data_rd = Rid::Invalid;
+    }
+
+    fn apply_style(&self, mut material: Gd<ShaderMaterial>) {
+        for (param, value) in &self.style {
+            material.set_shader_parameter(param, value);
+        }
+    }
+
+    fn clear_instances(&mut self) {
+        for mut instance in self.instances.drain(..) {
+            if instance.is_instance_valid() {
+                if let Some(mut parent) = instance.get_parent() {
+                    parent.remove_child(&instance);
+                }
+                instance.queue_free();
+            }
+        }
+    }
+}
+
+/// Compute the job's sprite size and its entry's rect and depth range.
+fn measure(job: &mut Job, ppu: f32) {
+    let to_view = job.pose.camera_basis.transposed();
+    let mut low = Vector3::splat(f32::INFINITY);
+    let mut high = Vector3::splat(f32::NEG_INFINITY);
+    for part in &job.pose.parts {
+        let aabb = part.transform * part.mesh.get_aabb();
+        for corner in aabb.corners() {
+            let corner = to_view * corner;
+            low = low.coord_min(corner);
+            high = high.coord_max(corner);
+        }
+    }
+    if job.pose.parts.is_empty() {
+        low = Vector3::ZERO;
+        high = Vector3::ZERO;
+    }
+    // the body's origin is on a pixel corner, so the sprite doesn't jitter
+    // between poses
+    let px_low = Vector2i::new((low.x * ppu).floor() as i32, (low.y * ppu).floor() as i32) - Vector2i::ONE * MARGIN;
+    let px_high = Vector2i::new((high.x * ppu).ceil() as i32, (high.y * ppu).ceil() as i32) + Vector2i::ONE * MARGIN;
+    job.size = (px_high - px_low).coord_min(Vector2i::ONE * MAX_SIZE);
+    let mut entry = job.entry.borrow_mut();
+    entry.pixels_per_unit = ppu;
+    entry.rect = Rect2::new(
+        Vector2::new(px_low.x as f32, px_low.y as f32) / ppu,
+        Vector2::new(job.size.x as f32, job.size.y as f32) / ppu,
+    );
+    entry.depth_range = low.z.abs().max(high.z.abs()) + 0.1;
+}
+
+/// New texture with the job's slot of the atlas texture.
+fn copy_sprite(rd: &mut Gd<RenderingDevice>, source: Rid, job: &Job) -> Rid {
+    let Some(source_format) = rd.texture_get_format(source) else {
+        return Rid::Invalid;
+    };
+    let mut format = RdTextureFormat::new_gd();
+    format.set_format(source_format.get_format());
+    format.set_width(job.size.x as u32);
+    format.set_height(job.size.y as u32);
+    format.set_usage_bits(
+        TextureUsageBits::SAMPLING_BIT | TextureUsageBits::CAN_COPY_TO_BIT | TextureUsageBits::CAN_COPY_FROM_BIT,
+    );
+    if is_rgba8(rd, source) {
+        // sampled through an sRGB view as source_color
+        format.add_shareable_format(DataFormat::R8G8B8A8_UNORM);
+        format.add_shareable_format(DataFormat::R8G8B8A8_SRGB);
+    }
+    let texture = rd.texture_create(&format, &RdTextureView::new_gd());
+    rd.texture_copy(
+        source,
+        texture,
+        Vector3::new(job.slot.x as f32, job.slot.y as f32, 0.),
+        Vector3::ZERO,
+        Vector3::new(job.size.x as f32, job.size.y as f32, 1.),
+        0,
+        0,
+        0,
+        0,
+    );
+    texture
+}
+
+fn is_rgba8(rd: &Gd<RenderingDevice>, texture: Rid) -> bool {
+    rd.clone().texture_get_format(texture).is_some_and(|format| {
+        let format = format.get_format();
+        format == DataFormat::R8G8B8A8_UNORM || format == DataFormat::R8G8B8A8_SRGB
+    })
+}
+
+/// Atlas viewport with an own world and a camera looking along -Z, rendering
+/// only when a pass is set up.
+fn create_viewport(environment: &Gd<Environment>) -> Gd<SubViewport> {
+    let mut viewport = SubViewport::new_alloc();
+    viewport.set_size(Vector2i::new(ATLAS_WIDTH, ATLAS_STEP));
+    viewport.set_transparent_background(true);
+    viewport.set_msaa_3d(Msaa::DISABLED);
+    viewport.set_screen_space_aa(ScreenSpaceAa::DISABLED);
+    viewport.set_use_debanding(false);
+    viewport.set_disable_input(true);
+    viewport.set_update_mode(UpdateMode::DISABLED);
+    let mut world = World3D::new_gd();
+    world.set_environment(environment);
+    viewport.set_world_3d(&world);
+    let mut camera = Camera3D::new_alloc();
+    camera.set_projection(ProjectionType::ORTHOGONAL);
+    camera.set_keep_aspect_mode(KeepAspect::HEIGHT);
+    camera.set_near(0.05);
+    viewport.add_child(&camera);
+    viewport
+}
+
+fn create_instance(part: &Part, place: Transform3D) -> Gd<MeshInstance3D> {
+    let mut instance = MeshInstance3D::new_alloc();
+    instance.set_mesh(&part.mesh);
+    instance.set_transform(place * part.transform);
+    instance.set_cast_shadows_setting(ShadowCastingSetting::OFF);
+    instance
+}
+
+/// Whether the RenderingDevice exists and is used from this (the main)
+/// thread: render thread calls then run right away. Otherwise sprites are
+/// read back instead of copied on the GPU.
+fn renders_on_this_thread() -> bool {
+    let mut server = RenderingServer::singleton();
+    if server.get_rendering_device().is_none() {
+        return false;
+    }
+    let called = Arc::new(AtomicBool::new(false));
+    server.call_on_render_thread(&Callable::from_custom(ThreadProbe(called.clone())));
+    called.load(Ordering::SeqCst)
+}
+
+/// Callable only recording it was called, safe on any thread.
+struct ThreadProbe(Arc<AtomicBool>);
+
+impl PartialEq for ThreadProbe {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::hash::Hash for ThreadProbe {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
+impl std::fmt::Display for ThreadProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PixelSpriteCache.thread_probe")
+    }
+}
+
+impl RustCallable for ThreadProbe {
+    fn invoke(&mut self, _args: &[&Variant]) -> Variant {
+        self.0.store(true, Ordering::SeqCst);
+        Variant::nil()
+    }
+}
+
+fn now() -> f64 {
+    Time::singleton().get_ticks_msec() as f64 / 1000.
+}
