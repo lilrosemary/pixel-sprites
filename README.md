@@ -14,7 +14,9 @@ two shaders are Godot files next to it.
 
 ## Use in a project
 
-1. Copy this directory to `res://addons/pixel_sprites/`.
+1. Add this repository as a git submodule at `res://addons/pixel_sprites/`
+   (`git -c protocol.file.allow=always submodule add <url> <godot project>/addons/pixel_sprites`;
+   the option is needed only for a local path url), or copy it there.
 2. Build the library: `cargo build` in `rust/` (the editor and debug
    exports load the debug build), `cargo build --release` for release
    exports. Other platforms need their Rust target (paths in

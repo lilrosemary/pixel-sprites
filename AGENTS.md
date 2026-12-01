@@ -1,0 +1,119 @@
+# pixel_sprites
+
+A Godot addon (Rust GDExtension, [gdext](https://github.com/godot-rust/gdext))
+drawing 3D bodies as pixel art sprites rendered at runtime. Usage and
+settings are in `README.md`; this file is for working on the addon itself.
+
+## Where it's used
+
+This repository (`~/projects/pixel_sprites`, local only, no remote yet) is
+the original. Projects include it as a git submodule at
+`addons/pixel_sprites/`:
+
+- `~/projects/veilways` (`game/addons/pixel_sprites`, Mobile renderer, so
+  the GPU copy path; Android). `PixelSpriteRenderer` in `prototype.tscn`
+  draws every `Actor`; FX bodies use their own pixel size. Its
+  `godot-screenshots` and `godot-benchmark` skills pixel-diff and time the
+  sprites against git revisions.
+- `~/projects/trap` (`game/godot/addons/pixel_sprites`, Compatibility
+  renderer, so atlas pages; browser). Skinned stop-motion chibis,
+  `PixelSpriteRenderer` in `levels/test_level.tscn` with `update_interval`
+  0, `view_angles` 8, `hover` off. Check it with
+  `game/tools/godot/capture.sh --script SCRIPT.gd` there.
+
+A change usually starts in one of the projects' submodule checkouts:
+
+1. Change and commit inside the submodule (it's on a detached HEAD), then
+   `git push origin HEAD:master`. The origin is this repository, it
+   accepts pushes into its checked-out branch
+   (`receive.denyCurrentBranch updateInstead`) while its working tree is
+   clean.
+2. Commit the new submodule commit in the project
+   (`git add game/addons/pixel_sprites`).
+3. Update the other project's submodule
+   (`git -C <addon dir> pull origin master`, then commit it there) and
+   check it still renders the same (both renderer paths matter: GPU copy
+   in veilways, pages in trap), or tell the user it's behind.
+
+Git refuses to clone or fetch a submodule from a local path by itself:
+pass `-c protocol.file.allow=always` to `git submodule update` and
+`git clone --recurse-submodules` (the projects' scripts do).
+
+## Rules
+
+- Standalone: no code or files of any project, projects only configure
+  the renderer's exports.
+- After Rust changes run `cargo clippy` and `cargo fmt` in `rust/`.
+- Android libraries (`rust/target/aarch64-linux-android/`) are built by
+  `build_android.sh`, rebuild before exporting whenever the Rust code
+  changed.
+- Commit messages: imperative subject, wrapped at 72 characters, a few
+  blunt bullet points instead of paragraphs.
+
+## Structure
+
+Crate in `rust/` (`.gdignore`d), `pixel_sprites.gdextension`. Shaders
+`pixel_sprite.gdshader` (the quad) and `pixel_sprite_data.gdshader` (data
+pass) are Godot files. `PixelSpriteRenderer` (`renderer.rs`, a node) adds
+a `PixelSprite` (`sprite.rs`) to every target under its parent (by class
+or group `pixel_sprite`, also added later). All its exports may change
+while running (`on_set` marks them, applied in the next `process`).
+
+- A sprite is a camera facing quad through the target's origin showing
+  images rendered by the cache (`cache.rs`) at `pixels_per_unit`: colors lit by white
+  ambient light only and data (view space normal, depth from the origin).
+  All sprites requested in a frame are rendered in one pass into an atlas
+  of two persistent SubViewports (each body turned so the fixed camera
+  sees it from its pose's camera), then copied on the GPU
+  (`RenderingDevice.texture_copy`, called directly as rendering runs on
+  the main thread) into the sprite's own textures used through
+  `Texture2DRD`; nothing waits for the GPU, the images for picking are
+  downloaded asynchronously (`texture_get_data_async`, picking uses the
+  previous sprite until then). Without a RenderingDevice on the main
+  thread (Compatibility, separate render thread) or with `atlas_pages`
+  each pass renders into an atlas page of its own (one SubViewport, colors
+  above data, kept while a sprite uses it, freed ones pooled) the sprites
+  read their region of (shader uniforms `color_origin`, `data_origin`,
+  `sprite_size`); a page is read back only for picking, once, when a ray
+  first comes near one of its sprites (same image and picks as the GPU
+  path). gdext panics on engine calls from other threads, so no Rust code
+  may run on the render thread.
+- Skinned meshes are posed on the CPU (`skin.rs`: arrays read once per
+  mesh, posed by the bind transforms; bone poses are part of the state and
+  the pose key). When a body is scanned each mesh's parents, casts and
+  skin binding (skeleton, bone and bind pose per bind) are kept, so a check
+  costs only the transforms, visibility and one call per bone (no signal
+  tells a held pose from a new one: Skeleton3D's `pose_updated` fires every
+  frame an animation plays). The renderer gets `process_priority` 1000
+  (after animations), so with `update_interval` 0 a cached pose shows in
+  the frame it's set.
+- Compatibility (trap uses it there, for the web): shaders branch on `CURRENT_RENDERER` - depth is
+  -1..1, unshaded output isn't converted to sRGB, shadow coordinates are
+  per vertex (the engine gets the quad moved in front of the body as
+  `VERTEX`, it's drawn at the real position through `POSITION`).
+  `get_render_stats()` times each kind of work.
+- The quad writes the body's depth and `LIGHT_VERTEX`, so it's lit,
+  shadowed and intersects the world like the meshes; it adds the outline
+  (empty pixels next to the body), darkens pixels behind depth edges (both
+  measured in screen pixels by default, stepping by the UV's screen
+  derivatives), lightens convex edges and posterizes light. The shadow is
+  cast by a shadow mesh of the shown sprite's pose (its meshes merged into
+  one `ArrayMesh`, one surface per material, cached by the meshes alone for
+  any camera). Picking snaps the ray to the screen pixel center, as the
+  shader decides there.
+- Sprites are cached by a pose key (scene, camera rotation relative to the
+  target, rounded mesh transforms), shared by all targets in it and kept
+  `keep_time` after their last use. The target's own rotation re-renders at
+  once, camera rotation and animations only on `update_sprite` (every
+  `update_interval`, optionally staggered, so animations are stepped;
+  sprites out of view or hidden wait until they may be seen). An update
+  first compares the sprite's state (camera rotation relative to the
+  target, settings, drawn meshes with transforms composed of local ones,
+  materials) and does nothing while it's equal, so short intervals are
+  cheap; the mesh list is rescanned when the renderer sees nodes added or
+  removed under the target.
+- The cache is a plain Rust struct shared (`Rc<RefCell>`) by the renderer
+  and its sprites, so sprites never bind the renderer. The renderer calls
+  into sprites and adds nodes under a `base_mut()` guard (the tree's
+  `node_added` calls back into it).
+
