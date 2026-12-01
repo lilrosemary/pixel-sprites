@@ -9,7 +9,8 @@ use godot::classes::geometry_instance_3d::ShadowCastingSetting;
 use godot::classes::{CsgShape3D, GeometryInstance3D, INode3D, Material, Mesh, MeshInstance3D, Node3D, Script};
 use godot::prelude::*;
 
-use crate::cache::{CacheRef, EntryRef, Part, Pose};
+use crate::cache::{CacheRef, Entry, EntryRef, Part, Pose};
+use crate::skin;
 
 /// Pixel art sprite drawing its parent's body instead of its meshes, added
 /// by [PixelSpriteRenderer]: a camera facing quad through the parent's
@@ -19,7 +20,8 @@ use crate::cache::{CacheRef, EntryRef, Part, Pose};
 ///
 /// The body is every [MeshInstance3D] and root [CSGShape3D] under the parent,
 /// except under top level nodes and nodes of
-/// [member PixelSpriteRenderer.excluded_classes].
+/// [member PixelSpriteRenderer.excluded_classes]. Skinned meshes are drawn
+/// in their skeleton's current pose.
 ///
 /// The sprite is rendered again when the pose changes: on the parent's own
 /// rotation at once, on camera rotation or animation of the body only when
@@ -78,12 +80,21 @@ pub struct PixelSprite {
 /// What a sprite depends on: the camera's rotation relative to the body,
 /// sprite settings and the shown meshes with their transforms relative to
 /// the body, materials and meshes. Compared exactly.
+type PartState = (
+    InstanceId,
+    Transform3D,
+    Option<InstanceId>,
+    Option<InstanceId>,
+    Option<Vec<Transform3D>>,
+);
+
 #[derive(PartialEq)]
 struct State {
     camera: Basis,
     pixels_per_unit: f32,
     view_angles: i32,
-    parts: Vec<(InstanceId, Transform3D, Option<InstanceId>, Option<InstanceId>)>,
+    /// Per mesh: instance, transform, material override, mesh, skin pose.
+    parts: Vec<PartState>,
 }
 
 #[godot_api]
@@ -305,12 +316,8 @@ impl PixelSprite {
         if !self.base().is_visible_in_tree() {
             return None;
         }
-        if shown.borrow().has_images() {
-            self.picked = Some(shown);
-        }
-        let picked = self.picked.clone()?;
-        let picked = picked.borrow();
-        let settings = self.cache.as_ref()?.borrow().settings.clone();
+        let cache = self.cache.clone()?;
+        let settings = cache.borrow().settings.clone();
         let viewport = self.base().get_viewport()?;
         let camera = viewport.get_camera_3d()?;
         // the pixel under the ray decides, as the shader does at its center
@@ -325,31 +332,57 @@ impl PixelSprite {
         if facing.abs() < 1e-5 {
             return None;
         }
-        let mut center = self.base().get_global_position();
-        if settings.snap_to_pixels {
-            // as the shader moves the quad
-            let ppu = picked.pixels_per_unit;
-            let plane = Vector2::new(center.dot(right), center.dot(up));
-            let on_grid = (plane * ppu).round() / ppu;
-            center += right * (on_grid.x - plane.x) + up * (on_grid.y - plane.y);
-        }
-        let distance = (center - origin).dot(back) / facing;
-        let offset = origin + direction * distance - center;
-        let mut outline_step = 1. / picked.pixels_per_unit;
-        if settings.outline_in_screen_pixels {
-            // world units of a screen pixel of the orthogonal camera
-            let pixels = if camera.get_keep_aspect_mode() == KeepAspect::HEIGHT {
-                render_size.y
+        let position = self.base().get_global_position();
+        // distance to the entry's quad and the point on it the ray crosses
+        let cross = |entry: &Entry| {
+            let mut center = position;
+            if settings.snap_to_pixels {
+                // as the shader moves the quad
+                let ppu = entry.pixels_per_unit;
+                let plane = Vector2::new(center.dot(right), center.dot(up));
+                let on_grid = (plane * ppu).round() / ppu;
+                center += right * (on_grid.x - plane.x) + up * (on_grid.y - plane.y);
+            }
+            let distance = (center - origin).dot(back) / facing;
+            let offset = origin + direction * distance - center;
+            (distance, Vector2::new(offset.dot(right), offset.dot(up)))
+        };
+        // world units of an outline pixel
+        let outline_step = |entry: &Entry| {
+            if settings.outline_in_screen_pixels {
+                // a screen pixel of the orthogonal camera
+                let pixels = if camera.get_keep_aspect_mode() == KeepAspect::HEIGHT {
+                    render_size.y
+                } else {
+                    render_size.x
+                };
+                camera.get_size() / pixels
             } else {
-                render_size.x
+                1. / entry.pixels_per_unit
+            }
+        };
+        if !shown.borrow().has_images() {
+            // read back (page mode) only when the ray comes near the sprite
+            let near = {
+                let entry = shown.borrow();
+                let reach = settings.outline_width as f32 * outline_step(&entry);
+                entry.rect.grow(reach).contains_point(cross(&entry).1)
             };
-            outline_step = camera.get_size() / pixels;
+            if near {
+                cache.borrow_mut().ensure_images(&shown);
+            }
         }
+        if shown.borrow().has_images() {
+            self.picked = Some(shown);
+        }
+        let picked = self.picked.clone()?;
+        let picked = picked.borrow();
+        let (distance, point) = cross(&picked);
         let depth = picked.depth_at(
-            Vector2::new(offset.dot(right), offset.dot(up)),
+            point,
             settings.outline_width,
             settings.outline_corners,
-            outline_step,
+            outline_step(&picked),
         )?;
         Some(distance - depth / facing.abs())
     }
@@ -373,6 +406,7 @@ impl PixelSprite {
                 continue;
             }
             let mut surface_materials = Vec::new();
+            let mut binds = None;
             let mesh = if let Ok(csg) = geometry.clone().try_cast::<CsgShape3D>() {
                 let meshes = csg.get_meshes();
                 if meshes.len() < 2 {
@@ -387,6 +421,7 @@ impl PixelSprite {
                         surface_materials.push(instance.get_surface_override_material(i));
                     }
                 }
+                binds = skin::bind_transforms(&instance);
                 mesh
             } else {
                 None
@@ -400,6 +435,7 @@ impl PixelSprite {
                 material_override: geometry.get_material_override(),
                 surface_materials,
                 casts_shadow: geometry.get_cast_shadows_setting() != ShadowCastingSetting::OFF,
+                binds,
             });
         }
         let path = target.get_scene_file_path();
@@ -422,10 +458,9 @@ impl PixelSprite {
         let mut parts = Vec::new();
         for geometry in self.geometry() {
             if self.is_shown(&geometry) {
-                let mesh = geometry
-                    .clone()
-                    .try_cast::<MeshInstance3D>()
-                    .ok()
+                let instance = geometry.clone().try_cast::<MeshInstance3D>().ok();
+                let mesh = instance
+                    .as_ref()
                     .and_then(|instance| instance.get_mesh())
                     .map(|mesh| mesh.instance_id());
                 parts.push((
@@ -433,6 +468,7 @@ impl PixelSprite {
                     self.relative_transform(&geometry.clone().upcast()),
                     geometry.get_material_override().map(|m| m.instance_id()),
                     mesh,
+                    instance.as_ref().and_then(skin::bind_transforms),
                 ));
             }
         }

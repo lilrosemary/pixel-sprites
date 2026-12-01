@@ -29,6 +29,12 @@ uniform vec4 rect;
 // Depth stored in the data image is scaled by it
 uniform float depth_range = 1.;
 uniform float pixels_per_unit = 32.;
+// Where the sprite is in the textures (an atlas page holding the color and
+// the data image): pixel origin of each image and the sprite's size, zero
+// size = the whole textures are the sprite
+uniform ivec2 color_origin = ivec2(0);
+uniform ivec2 data_origin = ivec2(0);
+uniform ivec2 sprite_size = ivec2(0);
 
 group_uniforms rendering;
 // Move by whole sprite pixels on a grid fixed in the world
@@ -108,6 +114,17 @@ varying vec2 v_pos;
 // Sprite pixel of the fragment, for dithering the light
 varying vec2 v_cell;
 
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+// Compatibility computes shadow coordinates per vertex, so LIGHT_VERTEX
+// can't move them: the engine gets the quad moved in front of the body
+// (VERTEX, outside the body's own shadow, see vertex()), it's drawn at its
+// real view space position kept here
+varying vec3 v_view;
+#define QUAD_VERTEX v_view
+#else
+#define QUAD_VERTEX VERTEX
+#endif
+
 
 // Threshold of the ordered dither in given pixel cell, from 0 to 1
 float dither_threshold(vec2 cell) {
@@ -131,12 +148,23 @@ float dithered_steps(float light, float steps, vec2 cell) {
 }
 
 
-vec4 fetch(sampler2D image, ivec2 px) {
-	ivec2 size = textureSize(image, 0);
-	if (any(lessThan(px, ivec2(0))) || any(greaterThanEqual(px, size))) {
-		return vec4(0.);
-	}
-	return texelFetch(image, px, 0);
+ivec2 sprite_pixels() {
+	return sprite_size.x > 0 ? sprite_size : textureSize(color_texture, 0);
+}
+
+
+bool outside(ivec2 px) {
+	return any(lessThan(px, ivec2(0))) || any(greaterThanEqual(px, sprite_pixels()));
+}
+
+
+vec4 fetch_color(ivec2 px) {
+	return outside(px) ? vec4(0.) : texelFetch(color_texture, color_origin + px, 0);
+}
+
+
+vec4 fetch_data(ivec2 px) {
+	return outside(px) ? vec4(0.) : texelFetch(data_texture, data_origin + px, 0);
 }
 
 
@@ -220,17 +248,23 @@ void vertex() {
 	v_pos = pos;
 	VERTEX = vec3(pos, 0.);
 	NORMAL = vec3(0., 0., 1.);
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	v_view = (MODELVIEW_MATRIX * vec4(VERTEX, 1.)).xyz;
+	POSITION = PROJECTION_MATRIX * vec4(v_view, 1.);
+	// the model's z is the view's: toward the camera
+	VERTEX.z = depth_range;
+#endif
 }
 
 
 void fragment() {
-	ivec2 size = textureSize(color_texture, 0);
+	ivec2 size = sprite_pixels();
 	ivec2 px = ivec2(floor(UV * vec2(size)));
 	// UV of a screen pixel (the quad faces the camera), before any discard
 	vec2 screen_step = abs(vec2(dFdx(UV).x, dFdy(UV).y));
 	v_cell = vec2(px);
-	vec4 color = fetch(color_texture, px);
-	vec4 data = fetch(data_texture, px);
+	vec4 color = fetch_color(px);
+	vec4 data = fetch_data(px);
 	vec3 albedo = vec3(0.);
 	vec3 emission = vec3(0.);
 	vec3 normal = vec3(0., 0., 1.);
@@ -247,9 +281,9 @@ void fragment() {
 					continue;
 				}
 				ivec2 other_px = outline_texel(UV, px, ivec2(x, y), screen_step, size);
-				vec4 other = fetch(color_texture, other_px);
+				vec4 other = fetch_color(other_px);
 				if (other.a > OUTLINE_ALPHA) {
-					depth = max(depth, data_depth(fetch(data_texture, other_px)));
+					depth = max(depth, data_depth(fetch_data(other_px)));
 					if (distance < nearest) {
 						nearest = distance;
 						body = other.rgb / other.a;
@@ -281,11 +315,11 @@ void fragment() {
 		bool behind_edge = false;
 		bool convex = false;
 		for (int i = 0; i < 4; i++) {
-			if (fetch(color_texture, px + NEIGHBOURS[i]).a <= 0.) {
+			if (fetch_color(px + NEIGHBOURS[i]).a <= 0.) {
 				silhouette = true;
 				continue;
 			}
-			vec4 other = fetch(data_texture, px + NEIGHBOURS[i]);
+			vec4 other = fetch_data(px + NEIGHBOURS[i]);
 			float other_depth = data_depth(other);
 			if (other_depth - depth > depth_edge) {
 				// see below
@@ -298,8 +332,8 @@ void fragment() {
 		// behind a closer neighbour (one outline pixel away)
 		for (int i = 0; i < 4; i++) {
 			ivec2 other_px = outline_texel(UV, px, NEIGHBOURS[i], screen_step, size);
-			if (other_px != px && fetch(color_texture, other_px).a > 0.
-					&& data_depth(fetch(data_texture, other_px)) - depth > depth_edge) {
+			if (other_px != px && fetch_color(other_px).a > 0.
+					&& data_depth(fetch_data(other_px)) - depth > depth_edge) {
 				behind_edge = true;
 			}
 		}
@@ -309,7 +343,7 @@ void fragment() {
 			albedo = min(albedo * (1. + edge_highlight), vec3(1.));
 		}
 		albedo = stylize(albedo);
-		if (rim_color.a > 0. && fetch(color_texture, px + rim_direction).a <= 0.) {
+		if (rim_color.a > 0. && fetch_color(px + rim_direction).a <= 0.) {
 			emission += rim_color.rgb * rim_color.a;
 		}
 		if (lit) {
@@ -329,17 +363,22 @@ void fragment() {
 	}
 	EMISSION = emission;
 	NORMAL = normal;
-	vec3 surface = VERTEX + vec3(0., 0., depth);
+	vec3 surface = QUAD_VERTEX + vec3(0., 0., depth);
 	if (pixel_light) {
 		vec2 center = vec2(
 			rect.x + (float(px.x) + 0.5) / pixels_per_unit,
 			rect.w - (float(px.y) + 0.5) / pixels_per_unit);
-		LIGHT_VERTEX = VERTEX + vec3(center - v_pos, depth);
+		LIGHT_VERTEX = QUAD_VERTEX + vec3(center - v_pos, depth);
 	} else {
 		LIGHT_VERTEX = surface;
 	}
 	vec4 clip = PROJECTION_MATRIX * vec4(surface + vec3(0., 0., depth_bias), 1.);
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	// OpenGL's normalized depth is -1 to 1, the depth buffer's 0 to 1
+	DEPTH = clip.z / clip.w * 0.5 + 0.5;
+#else
 	DEPTH = clip.z / clip.w;
+#endif
 }
 
 

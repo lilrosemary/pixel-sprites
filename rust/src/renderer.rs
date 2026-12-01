@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use godot::classes::notify::NodeNotification;
-use godot::classes::{INode, Input, InputEvent, InputEventMouse, InputEventMouseMotion, Node3D, Texture2D};
+use godot::classes::{INode, Input, InputEvent, InputEventMouse, InputEventMouseMotion, Node3D, Texture2D, Time};
 use godot::prelude::*;
 
 use crate::cache::{CacheRef, MAX_OUTLINE_WIDTH, Settings, SpriteCache};
@@ -69,6 +69,15 @@ pub struct PixelSpriteRenderer {
     #[export]
     #[init(val = 5.)]
     keep_time: f64,
+
+    /// Render sprites into atlas pages they're drawn from even where they
+    /// could be copied on the GPU into textures of their own. Without a
+    /// RenderingDevice on the main thread (Compatibility renderer, separate
+    /// render thread) pages are always used. Pages are read back from the GPU
+    /// (a stall) only for picking ([method PixelSprite.intersect_ray], hover),
+    /// once per page.
+    #[export]
+    atlas_pages: bool,
 
     /// Resolution of sprites: pixels per world unit.
     #[export_group(name = "Rendering")]
@@ -295,6 +304,22 @@ impl PixelSpriteRenderer {
         self.cache.as_ref().map_or(0, |cache| cache.borrow().len() as i64)
     }
 
+    /// Counters of the rendering work done so far (for profiling): `frames`
+    /// processed and milliseconds the renderer spent in them (`process_ms`,
+    /// checking and capturing poses), atlas `passes`, `sprites` rendered,
+    /// milliseconds spent setting up passes (`setup_ms`), copying or reading
+    /// back sprites (`read_ms`), creating materials (`finish_ms`) and posing
+    /// skinned meshes (`skin_ms`), the last `atlas` size, atlas `pages`
+    /// created, `pages_reused` from the pool and `reads` of pages for picking,
+    /// and whether sprites are copied on the GPU (`gpu_copy`, otherwise atlas
+    /// pages are used).
+    #[func]
+    pub fn get_render_stats(&self) -> VarDictionary {
+        self.cache
+            .as_ref()
+            .map_or_else(VarDictionary::new, |cache| cache.borrow().stats())
+    }
+
     /// Whether the node is drawn by the renderer when it's under its parent.
     #[func]
     pub fn is_target(&self, node: Gd<Node>) -> bool {
@@ -344,7 +369,7 @@ impl PixelSpriteRenderer {
 impl INode for PixelSpriteRenderer {
     fn ready(&mut self) {
         let cache = SpriteCache::create(self.settings());
-        let viewports = cache.borrow().viewports();
+        let viewports = cache.borrow().nodes();
         self.cache = Some(cache);
         self.apply_settings();
         let this = self.to_gd();
@@ -381,7 +406,7 @@ impl INode for PixelSpriteRenderer {
         let viewports = self.cache.take().map(|cache| {
             let mut cache = cache.borrow_mut();
             cache.shutdown();
-            cache.viewports()
+            cache.nodes()
         });
         let mut base = self.base_mut();
         // set up again if it enters the tree again
@@ -400,14 +425,52 @@ impl INode for PixelSpriteRenderer {
     }
 
     fn process(&mut self, delta: f64) {
+        let start = Time::singleton().get_ticks_usec();
+        self.process_sprites(delta);
+        if let Some(cache) = &self.cache {
+            cache
+                .borrow_mut()
+                .add_process_time(Time::singleton().get_ticks_usec() - start);
+        }
+    }
+
+    fn input(&mut self, event: Gd<InputEvent>) {
+        if event.try_cast::<InputEventMouseMotion>().is_ok() {
+            // over the scene again in unhandled_input unless the GUI takes it
+            self.mouse_position = None;
+        }
+    }
+
+    fn unhandled_input(&mut self, event: Gd<InputEvent>) {
+        if let Ok(mouse) = event.try_cast::<InputEventMouse>() {
+            self.mouse_position = Some(mouse.get_position());
+        }
+    }
+
+    fn on_notification(&mut self, what: NodeNotification) {
+        if what == NodeNotification::WM_MOUSE_EXIT {
+            self.mouse_position = None;
+        }
+    }
+
+    fn on_set(&mut self, _property: StringName, _value: Variant) -> bool {
+        // the setting itself is stored by the default setter
+        self.settings_dirty = true;
+        false
+    }
+}
+
+impl PixelSpriteRenderer {
+    /// Update due sprites and the hover.
+    fn process_sprites(&mut self, delta: f64) {
         if self.settings_dirty {
             self.apply_settings();
         }
         self.time += delta;
         self.sprites
             .retain(|_, sprite| sprite.is_instance_valid() && sprite.is_inside_tree());
-        let ids: Vec<InstanceId> = self.sprites.keys().copied().collect();
-        self.update_slots.retain(|id, _| ids.contains(id));
+        let sprites = &self.sprites;
+        self.update_slots.retain(|id, _| sprites.contains_key(id));
         let camera = self.base().get_viewport().and_then(|v| v.get_camera_3d());
         let frustum: Array<Plane> = camera.as_ref().map(|c| c.get_frustum()).unwrap_or_default();
         let mut due = Vec::new();
@@ -442,33 +505,6 @@ impl INode for PixelSpriteRenderer {
         }
     }
 
-    fn input(&mut self, event: Gd<InputEvent>) {
-        if event.try_cast::<InputEventMouseMotion>().is_ok() {
-            // over the scene again in unhandled_input unless the GUI takes it
-            self.mouse_position = None;
-        }
-    }
-
-    fn unhandled_input(&mut self, event: Gd<InputEvent>) {
-        if let Ok(mouse) = event.try_cast::<InputEventMouse>() {
-            self.mouse_position = Some(mouse.get_position());
-        }
-    }
-
-    fn on_notification(&mut self, what: NodeNotification) {
-        if what == NodeNotification::WM_MOUSE_EXIT {
-            self.mouse_position = None;
-        }
-    }
-
-    fn on_set(&mut self, _property: StringName, _value: Variant) -> bool {
-        // the setting itself is stored by the default setter
-        self.settings_dirty = true;
-        false
-    }
-}
-
-impl PixelSpriteRenderer {
     fn settings(&self) -> Settings {
         Settings {
             pixels_per_unit: self.pixels_per_unit as f32,
@@ -478,6 +514,7 @@ impl PixelSpriteRenderer {
             outline_in_screen_pixels: self.outline_in_screen_pixels,
             snap_to_pixels: self.snap_to_pixels,
             keep_time: self.keep_time,
+            atlas_pages: self.atlas_pages,
             excluded_classes: self.excluded_classes.as_slice().iter().map(StringName::from).collect(),
         }
     }

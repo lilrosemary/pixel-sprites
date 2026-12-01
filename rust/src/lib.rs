@@ -10,6 +10,7 @@ use godot::init::{ExtensionLibrary, gdextension};
 
 mod cache;
 mod renderer;
+mod skin;
 mod sprite;
 
 struct PixelSpritesExtension;

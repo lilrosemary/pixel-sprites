@@ -3,8 +3,9 @@
 Draws 3D bodies (characters, props) in Godot (4.5+) as lit pixel art
 sprites: each body is rendered into a small sprite at a fixed resolution
 and shown on a camera facing quad that is lit, shadowed and intersects
-the world like the meshes would. Animations and camera rotation are
-stepped like frames of pixel art.
+the world like the meshes would. Animations (also skinned meshes) and
+camera rotation are stepped like frames of pixel art. Works with every
+renderer: Forward+, Mobile and Compatibility (also on the web).
 
 Written in Rust with [gdext](https://github.com/godot-rust/gdext). The
 crate is in `rust/` (ignored by Godot through `rust/.gdignore`),
@@ -30,7 +31,9 @@ The renderer adds a `PixelSprite` child to every target. The body is every
 `MeshInstance3D` and root `CSGShape3D` under the target, except top level
 nodes and nodes of `excluded_classes` (e.g. effects played on a
 character). The meshes stay in the tree (they may animate) but aren't
-drawn; removing the renderer draws them again.
+drawn; removing the renderer draws them again. Skinned meshes are posed on
+the CPU (their arrays are read once per mesh), so skeleton animations
+show; blend shapes don't.
 
 ## Settings
 
@@ -39,7 +42,7 @@ the editor's help for each):
 
 | Group | Properties |
 |---|---|
-| (targets) | `target_class`, `target_group`, `excluded_classes`, `hover` |
+| (targets) | `target_class`, `target_group`, `excluded_classes`, `hover`, `atlas_pages` |
 | (updates) | `update_interval` (seconds between re-renders of rotated or animated bodies), `update_stagger`, `keep_time` |
 | Rendering | `pixels_per_unit`, `view_angles` (0 = exact camera, 8 = like 8-directional sprite sheets), `snap_to_pixels`, `alpha_dither`, `depth_bias` |
 | Outline | `outline_color`, `outline_width`, `outline_in_screen_pixels`, `outline_corners`, `outline_tint`, `outline_tint_shade` |
@@ -47,6 +50,12 @@ the editor's help for each):
 | Light | `light_steps`, `light_dither`, `pixel_light`, `shadow_strength`, `light_ramp`, `self_light`, `rim_color`, `rim_direction` |
 | Color | `saturation`, `color_levels`, `palette` |
 | Highlight | `highlight_fill`, `highlight_rim`, `highlight_pulse`, `highlight_pulse_speed`, `highlight_whiten` |
+
+For stop-motion animation (a few stepped poses) `update_interval = 0`
+shows a new pose the next frame (checking whether the pose changed is
+cheap); a longer interval steps smooth animations into frames. `view_angles`
+(e.g. 8) limits the directions bodies are drawn from, which also means
+fewer sprites to render and keep.
 
 ## Using the sprites
 
@@ -59,7 +68,8 @@ the editor's help for each):
   hovering the sprite (the nearest one under the mouse, unless the GUI
   takes the mouse motion; off with `hover = false`).
 - `PixelSpriteRenderer.get_sprite(target)`, `get_sprites()`,
-  `get_hovered()`, `get_cached_sprite_count()`. A target can find its
+  `get_hovered()`, `get_cached_sprite_count()`, `get_render_stats()`
+  (time spent per kind of work, for profiling). A target can find its
   sprite through `child_entered_tree` (it's a `PixelSprite` child).
 
 ## How it renders
@@ -67,14 +77,23 @@ the editor's help for each):
 Sprites are cached by pose (scene of the body, camera rotation relative to
 it, rounded mesh transforms), shared by all bodies in that pose and kept
 `keep_time` after their last use. All sprites requested in a frame are
-rendered in one pass into an atlas of two SubViewports: colors lit by
-white ambient light only and data (view space normal, depth from the
-origin, `pixel_sprite_data.gdshader`). With the RenderingDevice on the main
-thread (Forward+ and Mobile renderers, default thread model) the sprites
-are copied out on the GPU and their pixels for picking downloaded
-asynchronously; otherwise (separate render thread, Compatibility
-renderer) the atlas is read back (checked pixel-identical with the
-separate render thread; with Compatibility only picking was checked). `pixel_sprite.gdshader` draws the quad:
+rendered in one pass into an atlas: colors lit by white ambient light only
+and data (view space normal, depth from the origin,
+`pixel_sprite_data.gdshader`).
+
+- With the RenderingDevice on the main thread (Forward+ and Mobile, default
+  thread model) the sprites are copied out on the GPU into textures of
+  their own and their pixels for picking downloaded asynchronously.
+- Otherwise (Compatibility renderer, also on the web, or a separate render
+  thread) nothing can be copied on the GPU and reading textures back stalls
+  it, so each pass renders into an atlas page of its own (one SubViewport,
+  colors above data), which its sprites are drawn from. A page lives while
+  any of its sprites does; freed pages' viewports are pooled. A page is
+  read back only for picking (`intersect_ray`, hover), once, when a ray
+  first comes near one of its sprites. `atlas_pages = true` uses pages with
+  the other renderers too (same image).
+
+`pixel_sprite.gdshader` draws the quad:
 it writes the body's depth and light position, adds the outline, darkens
 pixels behind depth edges, lightens convex edges and posterizes light and
 colors. The shadow is cast by a mesh merged from the pose's meshes, so it
@@ -83,3 +102,14 @@ changes with the sprite.
 The editor reloads the library when it changes (`reloadable`), so
 `cargo build` while the editor runs is enough. The renderer does nothing
 in the editor.
+
+### Compatibility renderer
+
+The Compatibility renderer computes shadow coordinates per vertex, so the
+quad's per-pixel light position can't move them: there the engine is given
+the quad in front of the body for shadows (the body doesn't shadow its own
+sprite, shadows of the world still fall on it, a whole sprite at once
+rather than per pixel). Its normalized depth is -1 to 1 and its unshaded
+output isn't converted to sRGB; the shaders handle both
+(`CURRENT_RENDERER`). Lighting follows the renderer's own (Compatibility
+lights brighter than Forward+, as it does the meshes).

@@ -2,7 +2,8 @@
 // written as data read by pixel_sprite.gdshader - view space normal (RG,
 // zero for unshaded surfaces, which aren't lit), depth relative to the
 // body's origin (B, scaled by depth_range). The values are encoded so the
-// viewport's conversion to sRGB turns them back into the stored bytes.
+// viewport's conversion to sRGB turns them back into the stored bytes
+// (Compatibility doesn't convert this output).
 shader_type spatial;
 render_mode unshaded, cull_back, shadows_disabled, fog_disabled;
 
@@ -25,5 +26,10 @@ void fragment() {
 	float origin_z = (VIEW_MATRIX * vec4(0., 0., 0., 1.)).z;
 	float depth = clamp((VERTEX.z - origin_z) / depth_range * 0.5 + 0.5, 0., 1.);
 	vec2 normal = kind == 1 ? vec2(0.) : normalize(NORMAL).xy * 0.5 + 0.5;
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	// written as they are (no conversion of unshaded output to sRGB)
+	ALBEDO = vec3(normal, depth);
+#else
 	ALBEDO = srgb_to_linear(vec3(normal, depth));
+#endif
 }

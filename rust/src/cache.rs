@@ -9,9 +9,15 @@
 //! SubViewports - each body turned so the fixed camera sees it as its pose's
 //! camera would. The sprites are then copied on the GPU into their own
 //! textures used by their materials (Texture2DRD), nothing waits for the GPU:
-//! images for picking are downloaded asynchronously. Without a
-//! RenderingDevice usable from the main thread (Compatibility renderer,
-//! separate render thread) the atlas is read back instead.
+//! images for picking are downloaded asynchronously.
+//!
+//! Without a RenderingDevice usable from the main thread (Compatibility
+//! renderer, separate render thread) nothing can be copied on the GPU and
+//! reading textures back stalls it, so each pass renders into an atlas page
+//! of its own instead: one SubViewport holding the color images above the
+//! data images, kept (not rendered again) while any of its sprites lives;
+//! the sprites' materials read their region of it. It's read back only for
+//! picking, once per page, when a ray first comes near one of its sprites.
 //!
 //! Each sprite also gets a shadow mesh: the pose's meshes merged into one
 //! ArrayMesh, cached by the meshes alone (any camera rotation), drawn instead
@@ -35,11 +41,13 @@ use godot::classes::rendering_device::{DataFormat, TextureUsageBits};
 use godot::classes::sub_viewport::UpdateMode;
 use godot::classes::viewport::{Msaa, ScreenSpaceAa};
 use godot::classes::{
-    ArrayMesh, BaseMaterial3D, Camera3D, Environment, ImageTexture, Material, Mesh, MeshInstance3D, PointMesh,
-    QuadMesh, RdTextureFormat, RdTextureView, RenderingDevice, RenderingServer, Shader, ShaderMaterial, SubViewport,
-    SurfaceTool, Texture2D, Texture2Drd, Time, World3D,
+    ArrayMesh, BaseMaterial3D, Camera3D, Environment, Image, Material, Mesh, MeshInstance3D, PointMesh, QuadMesh,
+    RdTextureFormat, RdTextureView, RenderingDevice, RenderingServer, Shader, ShaderMaterial, SubViewport, SurfaceTool,
+    Texture2D, Texture2Drd, Time, World3D,
 };
 use godot::prelude::*;
+
+use crate::skin::SkinSource;
 
 pub const SPRITE_SHADER_PATH: &str = "res://addons/pixel_sprites/pixel_sprite.gdshader";
 
@@ -72,6 +80,14 @@ const ATLAS_STEP: i32 = 64;
 /// Empty pixels between sprites in the atlas.
 const ATLAS_GAP: i32 = 1;
 
+/// Viewports of freed atlas pages kept for later pages (creating or
+/// resizing one reallocates its render target).
+const PAGE_POOL: usize = 4;
+
+/// Sizes of atlas pages are rounded up to this many pixels, so pooled ones
+/// fit later passes.
+const PAGE_STEP: i32 = 64;
+
 /// Seconds between checks for expired sprites.
 const CLEANUP_INTERVAL: f64 = 0.5;
 
@@ -92,6 +108,8 @@ pub struct Settings {
     pub keep_time: f64,
     /// Nodes of these classes (and their children) aren't part of a body.
     pub excluded_classes: Vec<StringName>,
+    /// Render into atlas pages even when sprites could be copied on the GPU.
+    pub atlas_pages: bool,
 }
 
 /// Identifies poses with the same meshes in the same place, whatever the
@@ -120,6 +138,9 @@ pub struct Part {
     pub surface_materials: Vec<Option<Gd<Material>>>,
     /// Whether the mesh casts a shadow (as it was set up).
     pub casts_shadow: bool,
+    /// Bind transforms of a skinned mesh's pose (see
+    /// [`skin::bind_transforms`]), its `mesh` is posed by the cache.
+    pub binds: Option<Vec<Transform3D>>,
 }
 
 impl Part {
@@ -167,6 +188,12 @@ impl Pose {
             for axis in [origin.x, origin.y, origin.z] {
                 values.push((axis * pixels_per_unit).round() as i32);
             }
+            for bind in part.binds.iter().flatten() {
+                append_basis(&mut values, bind.basis, 64.);
+                for axis in [bind.origin.x, bind.origin.y, bind.origin.z] {
+                    values.push((axis * pixels_per_unit).round() as i32);
+                }
+            }
         }
         let mut view = Vec::new();
         append_basis(&mut view, camera_basis, 256.);
@@ -212,6 +239,10 @@ pub struct Entry {
     data_rd: Rid,
     pub material: Option<Gd<ShaderMaterial>>,
     textures: Vec<Gd<Texture2D>>,
+    /// Atlas page holding the images (page mode) and where in it.
+    page: Option<PageRef>,
+    color_origin: Vector2i,
+    data_origin: Vector2i,
     /// Casts the shadow of the pose, see [`SpriteCache::shadow_mesh`].
     pub shadow_mesh: Option<Gd<ArrayMesh>>,
     /// RGBA8 pixels of the textures for picking, downloaded a few frames
@@ -234,6 +265,9 @@ impl Default for Entry {
             data_rd: Rid::Invalid,
             material: None,
             textures: Vec::new(),
+            page: None,
+            color_origin: Vector2i::ZERO,
+            data_origin: Vector2i::ZERO,
             shadow_mesh: None,
             color_image: None,
             data_image: None,
@@ -340,6 +374,33 @@ impl Entry {
     }
 }
 
+/// Atlas page of the page mode: the viewport one pass rendered into, kept
+/// while sprites use it (freed with the last one).
+struct Page {
+    viewport: Gd<SubViewport>,
+    /// Gets the viewport back once the page is freed.
+    pool: Rc<RefCell<Vec<Gd<SubViewport>>>>,
+    /// The page's pixels, read back for picking (see
+    /// [`SpriteCache::ensure_images`]).
+    image: Option<Gd<Image>>,
+}
+
+type PageRef = Rc<RefCell<Page>>;
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        if !self.viewport.is_instance_valid() {
+            return;
+        }
+        let mut pool = self.pool.borrow_mut();
+        if pool.len() < PAGE_POOL && self.viewport.is_inside_tree() {
+            pool.push(self.viewport.clone());
+        } else {
+            self.viewport.queue_free();
+        }
+    }
+}
+
 /// Sprite waiting for or being rendered in an atlas pass.
 struct Job {
     entry: EntryRef,
@@ -373,11 +434,27 @@ pub struct SpriteCache {
     /// Shadow meshes by the poses' shadow keys, kept while something uses
     /// them.
     shadow_meshes: HashMap<ShadowKey, Option<Gd<ArrayMesh>>>,
+    /// Arrays of skinned meshes by the meshes' instance IDs.
+    skin_sources: HashMap<InstanceId, Rc<SkinSource>>,
+    /// Posed skinned meshes by the poses' shadow keys and part index, kept
+    /// while something uses them.
+    posed_meshes: HashMap<(ShadowKey, usize), Gd<ArrayMesh>>,
     sprite_shader: Gd<Shader>,
     /// Data pass materials by [`DataKind`].
     data_materials: Vec<Gd<ShaderMaterial>>,
     color_viewport: Gd<SubViewport>,
     data_viewport: Gd<SubViewport>,
+    /// Parent of the atlas pages and their shared world (page mode).
+    pages: Gd<Node>,
+    page_world: Gd<World3D>,
+    /// Viewports of freed pages, see [`PAGE_POOL`].
+    page_pool: Rc<RefCell<Vec<Gd<SubViewport>>>>,
+    /// Page the pass being drawn renders into (page mode) and where its data
+    /// images are relative to the color ones.
+    page: Option<PageRef>,
+    data_offset: Vector2i,
+    /// Size of the last pass's atlas or page.
+    last_atlas: Vector2i,
     /// Instances of the atlas pass being drawn.
     instances: Vec<Gd<MeshInstance3D>>,
     /// Sprites waiting for the next atlas pass.
@@ -388,13 +465,40 @@ pub struct SpriteCache {
     scheduled: bool,
     /// Seconds until expired sprites are freed next time.
     until_cleanup: f64,
-    /// Whether sprites are copied on the GPU (otherwise read back).
+    /// Whether sprites can be copied on the GPU (otherwise atlas pages are
+    /// used).
+    gpu_available: bool,
+    /// Whether the pass being drawn is copied on the GPU.
     gpu_copy: bool,
     downloads: Rc<RefCell<Vec<Download>>>,
     /// Shared by all sprites.
     pub quad_mesh: Gd<QuadMesh>,
     this: Weak<RefCell<SpriteCache>>,
     post_draw: Option<Callable>,
+    stats: Stats,
+}
+
+/// Work done by the cache, see [`SpriteCache::stats`].
+#[derive(Default)]
+struct Stats {
+    /// Atlas passes and sprites rendered in them.
+    passes: u64,
+    sprites: u64,
+    /// Microseconds spent laying out and setting up passes, reading or
+    /// copying the atlas, creating materials and posing skinned meshes.
+    setup_usec: u64,
+    read_usec: u64,
+    finish_usec: u64,
+    skin_usec: u64,
+    /// Size of the atlas in the last pass.
+    atlas: Vector2i,
+    /// Frames processed by the renderer and microseconds it spent in them.
+    frames: u64,
+    process_usec: u64,
+    /// Atlas pages created, reused from the pool and read back (page mode).
+    pages: u64,
+    pages_reused: u64,
+    reads: u64,
 }
 
 impl SpriteCache {
@@ -423,20 +527,38 @@ impl SpriteCache {
                 style: Vec::new(),
                 entries: HashMap::new(),
                 shadow_meshes: HashMap::new(),
+                skin_sources: HashMap::new(),
+                posed_meshes: HashMap::new(),
                 sprite_shader: load::<Shader>(SPRITE_SHADER_PATH),
                 data_materials,
-                color_viewport: create_viewport(&environment),
-                data_viewport: create_viewport(&environment),
+                color_viewport: create_viewport(Vector2i::new(ATLAS_WIDTH, ATLAS_STEP), World::Own(&environment)),
+                data_viewport: create_viewport(Vector2i::new(ATLAS_WIDTH, ATLAS_STEP), World::Own(&environment)),
+                pages: {
+                    let mut pages = Node::new_alloc();
+                    pages.set_name("Pages");
+                    pages
+                },
+                page_world: {
+                    let mut world = World3D::new_gd();
+                    world.set_environment(&environment);
+                    world
+                },
+                page: None,
+                page_pool: Rc::default(),
+                data_offset: Vector2i::ZERO,
+                last_atlas: Vector2i::ZERO,
                 instances: Vec::new(),
                 queue: Vec::new(),
                 rendering: Vec::new(),
                 scheduled: false,
                 until_cleanup: 0.,
-                gpu_copy: renders_on_this_thread(),
+                gpu_available: renders_on_this_thread(),
+                gpu_copy: false,
                 downloads: Rc::default(),
                 quad_mesh: QuadMesh::new_gd(),
                 this: this.clone(),
                 post_draw: None,
+                stats: Stats::default(),
             })
         });
         let weak = Rc::downgrade(&cache);
@@ -450,9 +572,49 @@ impl SpriteCache {
         cache
     }
 
-    /// Atlas viewports to be added to the tree.
-    pub fn viewports(&self) -> [Gd<SubViewport>; 2] {
-        [self.color_viewport.clone(), self.data_viewport.clone()]
+    /// Atlas viewports and the parent of atlas pages, to be added to the
+    /// tree.
+    pub fn nodes(&self) -> [Gd<Node>; 3] {
+        [
+            self.color_viewport.clone().upcast(),
+            self.data_viewport.clone().upcast(),
+            self.pages.clone(),
+        ]
+    }
+
+    /// Make sure the entry's images for picking are there: in page mode its
+    /// page is read back (stalls the GPU) if it wasn't yet. Images of the GPU
+    /// path arrive by themselves.
+    pub fn ensure_images(&mut self, entry: &EntryRef) {
+        let mut entry = entry.borrow_mut();
+        if entry.has_images() {
+            return;
+        }
+        let Some(page) = entry.page.clone() else {
+            return;
+        };
+        let mut page = page.borrow_mut();
+        if page.image.is_none() {
+            let start = usec();
+            page.image = page
+                .viewport
+                .get_texture()
+                .and_then(|texture| texture.get_image())
+                .map(|mut image| {
+                    image.convert(Format::RGBA8);
+                    image
+                });
+            self.stats.reads += 1;
+            self.stats.read_usec += usec() - start;
+        }
+        let Some(image) = &page.image else {
+            return;
+        };
+        let size = entry.size;
+        let color = image.get_region(Rect2i::new(entry.color_origin, size));
+        let data = image.get_region(Rect2i::new(entry.data_origin, size));
+        entry.color_image = color.map(|region| region.get_data().to_vec());
+        entry.data_image = data.map(|region| region.get_data().to_vec());
     }
 
     /// Number of cached sprites.
@@ -460,12 +622,40 @@ impl SpriteCache {
         self.entries.len()
     }
 
+    /// Count a frame the renderer processed in given time.
+    pub fn add_process_time(&mut self, usec: u64) {
+        self.stats.frames += 1;
+        self.stats.process_usec += usec;
+    }
+
+    /// Counters of the work done so far, see
+    /// `PixelSpriteRenderer.get_render_stats`.
+    pub fn stats(&self) -> VarDictionary {
+        let s = &self.stats;
+        vdict! {
+            "frames" => s.frames as i64,
+            "process_ms" => s.process_usec as f64 / 1000.,
+            "passes" => s.passes as i64,
+            "sprites" => s.sprites as i64,
+            "setup_ms" => s.setup_usec as f64 / 1000.,
+            "read_ms" => s.read_usec as f64 / 1000.,
+            "finish_ms" => s.finish_usec as f64 / 1000.,
+            "skin_ms" => s.skin_usec as f64 / 1000.,
+            "atlas" => s.atlas,
+            "pages" => s.pages as i64,
+            "pages_reused" => s.pages_reused as i64,
+            "reads" => s.reads as i64,
+            "gpu_copy" => self.gpu_available && !self.settings.atlas_pages,
+        }
+    }
+
     /// Sprite of given pose, rendered first if it isn't cached. Kept until
     /// released as many times.
-    pub fn retain(&mut self, pose: Pose) -> EntryRef {
+    pub fn retain(&mut self, mut pose: Pose) -> EntryRef {
         let entry = match self.entries.get(&pose.key) {
             Some(entry) => entry.clone(),
             None => {
+                self.pose_skins(&mut pose);
                 let entry = Rc::new(RefCell::new(Entry {
                     shadow_mesh: self.shadow_mesh(&pose),
                     ..Default::default()
@@ -540,6 +730,9 @@ impl SpriteCache {
         // referenced only here
         self.shadow_meshes
             .retain(|_, mesh| mesh.as_ref().is_some_and(|mesh| mesh.get_reference_count() > 1));
+        self.posed_meshes.retain(|_, mesh| mesh.get_reference_count() > 1);
+        self.skin_sources
+            .retain(|id, _| Gd::<Mesh>::try_from_instance_id(*id).is_ok());
     }
 
     /// Free everything on the GPU and stop rendering.
@@ -554,6 +747,33 @@ impl SpriteCache {
         self.queue.clear();
         self.rendering.clear();
         self.clear_instances();
+    }
+
+    /// Replace the skinned meshes of the pose by static meshes of their
+    /// poses (cached by the shadow key: the same pose for any camera).
+    fn pose_skins(&mut self, pose: &mut Pose) {
+        let start = usec();
+        for (i, part) in pose.parts.iter_mut().enumerate() {
+            let Some(binds) = &part.binds else {
+                continue;
+            };
+            let key = (pose.key.shadow.clone(), i);
+            let posed = match self.posed_meshes.get(&key) {
+                Some(mesh) => mesh.clone(),
+                None => {
+                    let source = self
+                        .skin_sources
+                        .entry(part.mesh.instance_id())
+                        .or_insert_with(|| Rc::new(SkinSource::read(&part.mesh)))
+                        .clone();
+                    let mesh = source.pose(binds);
+                    self.posed_meshes.insert(key, mesh.clone());
+                    mesh
+                }
+            };
+            part.mesh = posed.upcast();
+        }
+        self.stats.skin_usec += usec() - start;
     }
 
     /// Shadow mesh of the pose, merged from its meshes casting shadows (one
@@ -621,19 +841,37 @@ impl SpriteCache {
     /// Lay out the queued sprites in the atlas and set up its viewports to
     /// render them once.
     fn render_queue(&mut self) {
+        let start = usec();
+        self.render_queue_timed();
+        self.stats.setup_usec += usec() - start;
+    }
+
+    fn render_queue_timed(&mut self) {
         self.scheduled = false;
-        if !self.rendering.is_empty() || !self.color_viewport.is_inside_tree() {
+        if !self.rendering.is_empty() || !self.pages.is_inside_tree() {
             // scheduled again once the atlas being drawn is read
             return;
         }
         let mut jobs = std::mem::take(&mut self.queue);
+        self.gpu_copy = self.gpu_available && !self.settings.atlas_pages;
         let ppu = self.settings.pixels_per_unit;
-        let mut width = ATLAS_WIDTH;
         let mut depth: f32 = 0.;
+        let mut area = 0;
+        let mut widest = 0;
         for job in &mut jobs {
             measure(job, ppu);
-            width = width.max(job.size.x);
+            widest = widest.max(job.size.x);
+            area += (job.size.x + ATLAS_GAP) * (job.size.y + ATLAS_GAP);
         }
+        // pages are only as big as needed (about square), the GPU path's
+        // atlas is reused
+        let (mut width, max_height) = if self.gpu_copy {
+            (ATLAS_WIDTH, MAX_ATLAS_HEIGHT)
+        } else {
+            let side = ((area as f32 * 1.1).sqrt().ceil() as i32).min(ATLAS_WIDTH);
+            (side, MAX_ATLAS_HEIGHT / 2)
+        };
+        width = width.max(widest);
         jobs.sort_by_key(|job| std::cmp::Reverse(job.size.y));
         let mut cursor = Vector2i::ZERO;
         let mut shelf = 0;
@@ -642,7 +880,7 @@ impl SpriteCache {
                 cursor = Vector2i::new(0, cursor.y + shelf + ATLAS_GAP);
                 shelf = 0;
             }
-            if cursor.y + job.size.y > MAX_ATLAS_HEIGHT {
+            if cursor.y + job.size.y > max_height {
                 self.queue.push(job);
                 continue;
             }
@@ -655,12 +893,38 @@ impl SpriteCache {
         if self.rendering.is_empty() {
             return;
         }
-        let needed = Vector2::new(width as f32, (cursor.y + shelf) as f32);
-        let size = ((needed / ATLAS_STEP as f32).ceil() * ATLAS_STEP as f32)
-            .to_vector2i()
-            .coord_max(self.color_viewport.get_size());
-        for viewport in self.viewports() {
-            let mut viewport = viewport;
+        let used = Vector2i::new(width, cursor.y + shelf);
+        // where the color and data images go: two atlas viewports or one page
+        // with the data below the colors
+        let (size, data_offset, mut color_target, mut data_target) = if self.gpu_copy {
+            let needed = Vector2::new(used.x as f32, used.y as f32);
+            let size = ((needed / ATLAS_STEP as f32).ceil() * ATLAS_STEP as f32)
+                .to_vector2i()
+                .coord_max(self.color_viewport.get_size());
+            (
+                size,
+                Vector2i::ZERO,
+                self.color_viewport.clone(),
+                self.data_viewport.clone(),
+            )
+        } else {
+            let size = Vector2i::new(used.x, used.y * 2 + ATLAS_GAP);
+            let size = Vector2i::new(round_up(size.x, PAGE_STEP), round_up(size.y, PAGE_STEP));
+            let viewport = self.page_viewport(size);
+            self.page = Some(Rc::new(RefCell::new(Page {
+                viewport: viewport.clone(),
+                pool: self.page_pool.clone(),
+                image: None,
+            })));
+            (size, Vector2i::new(0, used.y + ATLAS_GAP), viewport.clone(), viewport)
+        };
+        let targets = if self.gpu_copy {
+            vec![color_target.clone(), data_target.clone()]
+        } else {
+            vec![color_target.clone()]
+        };
+        self.last_atlas = size;
+        for mut viewport in targets {
             viewport.set_size(size);
             if let Some(mut camera) = viewport.get_camera_3d() {
                 camera.set_size(size.y as f32 / ppu);
@@ -674,14 +938,13 @@ impl SpriteCache {
             // the sprite's rect onto its slot, the body turned as seen by the
             // pose's camera
             let entry = job.entry.borrow();
-            let corner = Vector2::new(
-                job.slot.x as f32 - size.x as f32 / 2.,
-                size.y as f32 / 2. - job.slot.y as f32,
-            ) / ppu;
-            let offset = corner - Vector2::new(entry.rect.position.x, entry.rect.end().y);
-            let place = Transform3D::new(job.pose.camera_basis.inverse(), Vector3::new(offset.x, offset.y, 0.));
+            let place = |slot: Vector2i| {
+                let corner = Vector2::new(slot.x as f32 - size.x as f32 / 2., size.y as f32 / 2. - slot.y as f32) / ppu;
+                let offset = corner - Vector2::new(entry.rect.position.x, entry.rect.end().y);
+                Transform3D::new(job.pose.camera_basis.inverse(), Vector3::new(offset.x, offset.y, 0.))
+            };
             for part in &job.pose.parts {
-                let mut color = create_instance(part, place);
+                let mut color = create_instance(part, place(job.slot));
                 if let Some(material) = &part.material_override {
                     color.set_material_override(material);
                 }
@@ -690,19 +953,20 @@ impl SpriteCache {
                         color.set_surface_override_material(i as i32, material);
                     }
                 }
-                self.color_viewport.add_child(&color);
-                let mut data = create_instance(part, place);
+                color_target.add_child(&color);
+                let mut data = create_instance(part, place(job.slot + data_offset));
                 for i in 0..part.mesh.get_surface_count() {
                     let material = &self.data_materials[part.data_kind(i) as usize];
                     data.set_surface_override_material(i, material);
                 }
                 data.set_instance_shader_parameter("depth_range", &entry.depth_range.to_variant());
-                self.data_viewport.add_child(&data);
+                data_target.add_child(&data);
                 instances.push(color);
                 instances.push(data);
             }
         }
         self.instances = instances;
+        self.data_offset = data_offset;
     }
 
     fn on_frame_post_draw(&mut self) {
@@ -710,14 +974,21 @@ impl SpriteCache {
             return;
         }
         let jobs = std::mem::take(&mut self.rendering);
+        let start = usec();
         if self.gpu_copy {
             self.copy_sprites(&jobs);
         } else {
-            self.read_sprites(&jobs);
+            self.use_page(&jobs);
         }
+        let read = usec();
         for job in &jobs {
             self.finish_sprite(job);
         }
+        self.stats.passes += 1;
+        self.stats.sprites += jobs.len() as u64;
+        self.stats.read_usec += read - start;
+        self.stats.finish_usec += usec() - read;
+        self.stats.atlas = self.last_atlas;
         self.clear_instances();
         if !self.queue.is_empty() {
             self.schedule();
@@ -767,37 +1038,42 @@ impl SpriteCache {
         }
     }
 
-    /// Read the atlas back and cut the sprites of an atlas pass out of it
-    /// (CPU path).
-    fn read_sprites(&mut self, jobs: &[Job]) {
-        let read = |viewport: &Gd<SubViewport>| {
-            let mut image = viewport.get_texture().and_then(|t| t.get_image())?;
-            image.convert(Format::RGBA8);
-            Some(image)
-        };
-        let (Some(color), Some(data)) = (read(&self.color_viewport), read(&self.data_viewport)) else {
-            godot_error!("Pixel sprite atlas couldn't be read");
+    /// Viewport for a new atlas page of given size: a pooled one (of that
+    /// size if there is one) or a new one.
+    fn page_viewport(&mut self, size: Vector2i) -> Gd<SubViewport> {
+        let mut pool = self.page_pool.borrow_mut();
+        pool.retain(|viewport| viewport.is_instance_valid());
+        let fitting = pool.iter().position(|viewport| viewport.get_size() == size);
+        if let Some(mut viewport) = fitting.or((!pool.is_empty()).then_some(0)).map(|i| pool.remove(i)) {
+            if viewport.get_size() != size {
+                viewport.set_size(size);
+            }
+            self.stats.pages_reused += 1;
+            return viewport;
+        }
+        drop(pool);
+        let viewport = create_viewport(size, World::Shared(&self.page_world));
+        self.pages.add_child(&viewport);
+        self.stats.pages += 1;
+        viewport
+    }
+
+    /// Let the sprites of a pass use the page they were rendered into.
+    fn use_page(&mut self, jobs: &[Job]) {
+        let Some(page) = self.page.take() else {
             return;
         };
+        let Some(texture) = page.borrow().viewport.get_texture() else {
+            return;
+        };
+        let texture: Gd<Texture2D> = texture.upcast();
         for job in jobs {
-            let rect = Rect2i::new(job.slot, job.size);
             let mut entry = job.entry.borrow_mut();
             entry.size = job.size;
-            let mut textures = Vec::new();
-            for (image, is_data) in [(&color, false), (&data, true)] {
-                let Some(region) = image.get_region(rect) else {
-                    continue;
-                };
-                if is_data {
-                    entry.data_image = Some(region.get_data().to_vec());
-                } else {
-                    entry.color_image = Some(region.get_data().to_vec());
-                }
-                if let Some(texture) = ImageTexture::create_from_image(&region) {
-                    textures.push(texture.upcast());
-                }
-            }
-            entry.textures = textures;
+            entry.color_origin = job.slot;
+            entry.data_origin = job.slot + self.data_offset;
+            entry.page = Some(page.clone());
+            entry.textures = vec![texture.clone(), texture.clone()];
         }
     }
 
@@ -816,6 +1092,11 @@ impl SpriteCache {
         material.set_shader_parameter("rect", &rect.to_variant());
         material.set_shader_parameter("depth_range", &entry.depth_range.to_variant());
         material.set_shader_parameter("pixels_per_unit", &entry.pixels_per_unit.to_variant());
+        if entry.page.is_some() {
+            material.set_shader_parameter("color_origin", &entry.color_origin.to_variant());
+            material.set_shader_parameter("data_origin", &entry.data_origin.to_variant());
+            material.set_shader_parameter("sprite_size", &entry.size.to_variant());
+        }
         self.apply_style(material.clone());
         entry.material = Some(material);
         entry.is_ready = true;
@@ -838,6 +1119,7 @@ impl SpriteCache {
         }
         entry.color_rd = Rid::Invalid;
         entry.data_rd = Rid::Invalid;
+        entry.page = None;
     }
 
     fn apply_style(&self, mut material: Gd<ShaderMaterial>) {
@@ -928,20 +1210,32 @@ fn is_rgba8(rd: &Gd<RenderingDevice>, texture: Rid) -> bool {
     })
 }
 
-/// Atlas viewport with an own world and a camera looking along -Z, rendering
-/// only when a pass is set up.
-fn create_viewport(environment: &Gd<Environment>) -> Gd<SubViewport> {
+/// World of an atlas viewport.
+enum World<'a> {
+    /// New world with the environment.
+    Own(&'a Gd<Environment>),
+    Shared(&'a Gd<World3D>),
+}
+
+/// Atlas viewport with a camera looking along -Z, rendering only when a
+/// pass is set up.
+fn create_viewport(size: Vector2i, world: World) -> Gd<SubViewport> {
     let mut viewport = SubViewport::new_alloc();
-    viewport.set_size(Vector2i::new(ATLAS_WIDTH, ATLAS_STEP));
+    viewport.set_size(size);
     viewport.set_transparent_background(true);
     viewport.set_msaa_3d(Msaa::DISABLED);
     viewport.set_screen_space_aa(ScreenSpaceAa::DISABLED);
     viewport.set_use_debanding(false);
     viewport.set_disable_input(true);
     viewport.set_update_mode(UpdateMode::DISABLED);
-    let mut world = World3D::new_gd();
-    world.set_environment(environment);
-    viewport.set_world_3d(&world);
+    match world {
+        World::Shared(world) => viewport.set_world_3d(world),
+        World::Own(environment) => {
+            let mut world = World3D::new_gd();
+            world.set_environment(environment);
+            viewport.set_world_3d(&world);
+        }
+    }
     let mut camera = Camera3D::new_alloc();
     camera.set_projection(ProjectionType::ORTHOGONAL);
     camera.set_keep_aspect_mode(KeepAspect::HEIGHT);
@@ -997,6 +1291,14 @@ impl RustCallable for ThreadProbe {
         self.0.store(true, Ordering::SeqCst);
         Variant::nil()
     }
+}
+
+fn round_up(value: i32, step: i32) -> i32 {
+    (value + step - 1) / step * step
+}
+
+fn usec() -> u64 {
+    Time::singleton().get_ticks_usec()
 }
 
 fn now() -> f64 {
