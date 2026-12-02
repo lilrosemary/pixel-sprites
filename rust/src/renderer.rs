@@ -688,7 +688,8 @@ impl PixelSpriteRenderer {
             .get_children()
             .iter_shared()
             .find_map(|child| child.try_cast::<PixelSprite>().ok());
-        if let Some(sprite) = existing {
+        if let Some(mut sprite) = existing {
+            sprite.bind_mut().adopt(cache);
             self.sprites.insert(target.instance_id(), sprite);
             return;
         }

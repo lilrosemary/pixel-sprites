@@ -109,6 +109,15 @@ uniform float highlight_pulse : hint_range(0., 1.) = 0.35;
 uniform float highlight_pulse_speed = 4.;
 uniform float highlight_whiten : hint_range(0., 1.) = 0.5;
 
+group_uniforms tint;
+// Per sprite (PixelSprite.tint_*): color blended over the body as a gradient
+// across the sprite, from full strength (alpha) on the side `tint_angle`
+// points to (radians, screen space, 0 = right, PI / 2 = up) to none on the
+// opposite side; `tint_mode`: 0 multiply, 1 overlay, 2 screen, 3 soft light
+instance uniform vec4 tint_color : source_color = vec4(0.);
+instance uniform float tint_angle = 1.5707964;
+instance uniform int tint_mode = 0;
+
 // Position on the quad relative to the body's origin
 varying vec2 v_pos;
 // Sprite pixel of the fragment, for dithering the light
@@ -194,6 +203,31 @@ vec3 to_linear(vec3 c) {
 	return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThan(c, vec3(0.04045)));
 }
 
+
+// The sprite's tint gradient blended over a body color at sprite pixel px
+// (in sRGB, like a paint program's blend modes)
+vec3 tint(vec3 albedo, ivec2 px, ivec2 size) {
+	if (tint_color.a <= 0.) {
+		return albedo;
+	}
+	vec2 dir = vec2(cos(tint_angle), -sin(tint_angle));
+	vec2 uv = (vec2(px) + 0.5) / vec2(size) - 0.5;
+	float along = dot(uv, dir) / (0.5 * (abs(dir.x) + abs(dir.y)));
+	float amount = clamp(0.5 + 0.5 * along, 0., 1.) * tint_color.a;
+	vec3 c = to_srgb(clamp(albedo, 0., 1.));
+	vec3 t = to_srgb(tint_color.rgb);
+	vec3 blended;
+	if (tint_mode == 1) {
+		blended = mix(2. * c * t, 1. - 2. * (1. - c) * (1. - t), step(0.5, c));
+	} else if (tint_mode == 2) {
+		blended = 1. - (1. - c) * (1. - t);
+	} else if (tint_mode == 3) {
+		blended = (1. - 2. * t) * c * c + 2. * t * c;
+	} else {
+		blended = c * t;
+	}
+	return to_linear(mix(c, blended, amount));
+}
 
 // Saturation, palette and posterization applied to a body color
 vec3 stylize(vec3 albedo) {
@@ -294,7 +328,7 @@ void fragment() {
 		if (nearest > outline_width) {
 			discard;
 		}
-		vec3 outline = mix(outline_color.rgb, stylize(body) * outline_tint_shade, outline_tint);
+		vec3 outline = mix(outline_color.rgb, stylize(tint(body, px, size)) * outline_tint_shade, outline_tint);
 		float alpha = mix(outline_color.a, 1., highlight_color.a);
 		if (!dither(alpha, outline_in_screen_pixels ? FRAGCOORD.xy : vec2(px))) {
 			discard;
@@ -342,7 +376,7 @@ void fragment() {
 		} else if (convex) {
 			albedo = min(albedo * (1. + edge_highlight), vec3(1.));
 		}
-		albedo = stylize(albedo);
+		albedo = stylize(tint(albedo, px, size));
 		if (rim_color.a > 0. && fetch_color(px + rim_direction).a <= 0.) {
 			emission += rim_color.rgb * rim_color.a;
 		}

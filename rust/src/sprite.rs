@@ -75,6 +75,29 @@ pub struct PixelSprite {
     needs_update: bool,
 
     highlight: Color,
+
+    /// Color blended over the sprite as a gradient: its alpha is the
+    /// strength on the side [member tint_angle] points to, fading to none on
+    /// the opposite side. Applied before the renderer's color settings
+    /// (saturation, levels, palette). Transparent = no tint. Put a
+    /// PixelSprite with it under a target in a scene, the renderer takes it
+    /// over.
+    #[export]
+    #[var(set = set_tint_color)]
+    #[init(val = Color::from_rgba(1., 1., 1., 0.))]
+    tint_color: Color,
+
+    /// Screen direction (degrees, 0 = right, 90 = up) of the tint's full
+    /// strength side.
+    #[export(range = (-180., 180., 1.))]
+    #[var(set = set_tint_angle)]
+    #[init(val = 90.)]
+    tint_angle: f32,
+
+    /// How the tint is blended: multiply, overlay, screen or soft light.
+    #[export(enum = (Multiply = 0, Overlay = 1, Screen = 2, SoftLight = 3))]
+    #[var(set = set_tint_mode)]
+    tint_mode: i32,
 }
 
 /// Mesh of the body with what checking it needs, found when the body is
@@ -189,6 +212,24 @@ impl PixelSprite {
         self.highlight
     }
 
+    #[func]
+    pub fn set_tint_color(&mut self, color: Color) {
+        self.tint_color = color;
+        self.apply_tint();
+    }
+
+    #[func]
+    pub fn set_tint_angle(&mut self, degrees: f32) {
+        self.tint_angle = degrees;
+        self.apply_tint();
+    }
+
+    #[func]
+    pub fn set_tint_mode(&mut self, mode: i32) {
+        self.tint_mode = mode;
+        self.apply_tint();
+    }
+
     /// Distance along the ray (of the viewport's camera) to the pixel of the
     /// sprite it crosses, INF if it misses the sprite. Picks the body pixel
     /// perfect, outline included.
@@ -282,6 +323,30 @@ impl PixelSprite {
         sprite
     }
 
+    /// Take over a sprite that wasn't created by a renderer (put in a scene).
+    pub fn adopt(&mut self, cache: CacheRef) {
+        if self.cache.is_some() {
+            return;
+        }
+        if let Some(quad) = &mut self.quad {
+            quad.set_mesh(&cache.borrow().quad_mesh);
+        }
+        self.cache = Some(cache);
+    }
+
+    fn apply_tint(&mut self) {
+        let (color, angle, mode) = (self.tint_color, self.tint_angle, self.tint_mode);
+        if let Some(quad) = &mut self.quad {
+            Self::set_tint_parameters(quad, color, angle, mode);
+        }
+    }
+
+    fn set_tint_parameters(quad: &mut Gd<MeshInstance3D>, color: Color, angle: f32, mode: i32) {
+        quad.set_instance_shader_parameter("tint_color", &color.to_variant());
+        quad.set_instance_shader_parameter("tint_angle", &angle.to_radians().to_variant());
+        quad.set_instance_shader_parameter("tint_mode", &mode.to_variant());
+    }
+
     fn create_children(&mut self) {
         let mut quad = MeshInstance3D::new_alloc();
         if let Some(cache) = &self.cache {
@@ -290,6 +355,7 @@ impl PixelSprite {
         quad.set_cast_shadows_setting(ShadowCastingSetting::OFF);
         quad.set_visible(false);
         quad.set_instance_shader_parameter("highlight_color", &self.highlight.to_variant());
+        Self::set_tint_parameters(&mut quad, self.tint_color, self.tint_angle, self.tint_mode);
         let mut shadow = MeshInstance3D::new_alloc();
         shadow.set_cast_shadows_setting(ShadowCastingSetting::SHADOWS_ONLY);
         self.quad = Some(quad.clone());

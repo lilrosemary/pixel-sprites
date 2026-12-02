@@ -37,6 +37,18 @@ drawn; removing the renderer draws them again. Skinned meshes are posed on
 the CPU (their arrays are read once per mesh), so skeleton animations
 show; blend shapes don't.
 
+## Per sprite tint
+
+A `PixelSprite` can blend a color over its sprite as a gradient:
+`tint_color` (alpha = strength on the full side, transparent = off),
+`tint_angle` (screen direction of the full side in degrees, 0 = right,
+90 = up; it fades to nothing on the opposite side) and `tint_mode`
+(multiply, overlay, screen, soft light). It's applied to the body's colors
+before the renderer's color settings (saturation, levels, palette), so the
+gradient bands like the rest of the sprite. To set it in a scene, put a
+`PixelSprite` node under the target (the renderer takes it over instead of
+adding its own), e.g. with a script picking a tint per instance.
+
 ## Settings
 
 Every property of `PixelSpriteRenderer` can be changed while running (see
