@@ -141,6 +141,16 @@ pub struct Part {
     /// Bind transforms of a skinned mesh's pose (see
     /// [`skin::bind_transforms`]), its `mesh` is posed by the cache.
     pub binds: Option<Vec<Transform3D>>,
+    /// Blend shape weights of the mesh instance (empty: none); with any
+    /// non-zero weight the cache mixes the blend shapes into the mesh.
+    pub blend_weights: Vec<f32>,
+}
+
+impl Part {
+    /// Whether the cache poses the mesh (skin or blend shapes).
+    fn needs_posing(&self) -> bool {
+        self.binds.is_some() || self.blend_weights.iter().any(|w| *w != 0.)
+    }
 }
 
 impl Part {
@@ -194,6 +204,8 @@ impl Pose {
                     values.push((axis * pixels_per_unit).round() as i32);
                 }
             }
+            values.push(part.blend_weights.len() as i32);
+            values.extend(part.blend_weights.iter().map(|w| (w * 1000.).round() as i32));
         }
         let mut view = Vec::new();
         append_basis(&mut view, camera_basis, 256.);
@@ -762,14 +774,15 @@ impl SpriteCache {
         self.clear_instances();
     }
 
-    /// Replace the skinned meshes of the pose by static meshes of their
-    /// poses (cached by the shadow key: the same pose for any camera).
+    /// Replace the skinned meshes (and meshes with blend shape weights) of the
+    /// pose by static meshes of their poses (cached by the shadow key: the
+    /// same pose for any camera).
     fn pose_skins(&mut self, pose: &mut Pose) {
         let start = usec();
         for (i, part) in pose.parts.iter_mut().enumerate() {
-            let Some(binds) = &part.binds else {
+            if !part.needs_posing() {
                 continue;
-            };
+            }
             let key = (pose.key.shadow.clone(), i);
             let posed = match self.posed_meshes.get(&key) {
                 Some(mesh) => mesh.clone(),
@@ -779,7 +792,7 @@ impl SpriteCache {
                         .entry(part.mesh.instance_id())
                         .or_insert_with(|| Rc::new(SkinSource::read(&part.mesh)))
                         .clone();
-                    let mesh = source.pose(binds);
+                    let mesh = source.pose(part.binds.as_deref(), &part.blend_weights);
                     self.posed_meshes.insert(key, mesh.clone());
                     mesh
                 }

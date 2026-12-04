@@ -80,7 +80,13 @@ while running (`on_set` marks them, applied in the next `process`).
   may run on the render thread.
 - Skinned meshes are posed on the CPU (`skin.rs`: arrays read once per
   mesh, posed by the bind transforms; bone poses are part of the state and
-  the pose key). When a body is scanned each mesh's parents, casts and
+  the pose key). Blend shapes likewise: their arrays are read with the
+  mesh's, the instance's weights (part of the state and the pose key) are
+  mixed in before skinning, as the renderer does (normalized mode:
+  `base * (1 - sum w) + sum w * shape`, shapes absolute; relative mode:
+  `base + sum w * shape`); a mesh with only non-zero weights (no skin) is
+  posed too. `PixelSprite.invalidate_geometry()` also forces a re-render
+  (e.g. equipment attached to the body). When a body is scanned each mesh's parents, casts and
   skin binding (skeleton, bone and bind pose per bind) are kept, so a check
   costs only the transforms, visibility and one call per bone (no signal
   tells a held pose from a new one: Skeleton3D's `pose_updated` fires every

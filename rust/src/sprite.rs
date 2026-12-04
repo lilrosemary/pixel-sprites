@@ -131,6 +131,7 @@ type PartState = (
     Option<InstanceId>,
     Option<InstanceId>,
     Option<Vec<Transform3D>>,
+    Vec<f32>,
 );
 
 #[derive(PartialEq)]
@@ -138,7 +139,8 @@ struct State {
     camera: Basis,
     pixels_per_unit: f32,
     view_angles: i32,
-    /// Per mesh: instance, transform, material override, mesh, skin pose.
+    /// Per mesh: instance, transform, material override, mesh, skin pose,
+    /// blend shape weights.
     parts: Vec<PartState>,
 }
 
@@ -198,11 +200,12 @@ impl PixelSprite {
         self.show_pending_if_ready();
     }
 
-    /// Scan the body's meshes again on the next update (nodes under the
-    /// parent were added or removed).
+    /// Scan the body's meshes again and render the sprite again on the next
+    /// update (nodes under the parent were added or removed, e.g. equipment).
     #[func]
     pub fn invalidate_geometry(&mut self) {
         self.geometry_valid = false;
+        self.needs_update = true;
     }
 
     /// Highlight the body in given color, its alpha being the strength
@@ -509,6 +512,7 @@ impl PixelSprite {
             }
             let mut surface_materials = Vec::new();
             let mut binds = None;
+            let mut blend_weights = Vec::new();
             let mesh = if let Some(csg) = &part.csg {
                 let meshes = csg.get_meshes();
                 if meshes.len() < 2 {
@@ -524,6 +528,7 @@ impl PixelSprite {
                     }
                 }
                 binds = part.skin.as_ref().map(|skin| skin.bind_transforms(&skin.bone_poses()));
+                blend_weights = blend_weights_of(instance);
                 mesh
             } else {
                 None
@@ -538,6 +543,7 @@ impl PixelSprite {
                 surface_materials,
                 casts_shadow: part.geometry.get_cast_shadows_setting() != ShadowCastingSetting::OFF,
                 binds,
+                blend_weights,
             });
         }
         let path = target.get_scene_file_path();
@@ -569,6 +575,7 @@ impl PixelSprite {
                         .and_then(|instance| instance.get_mesh())
                         .map(|mesh| mesh.instance_id()),
                     part.skin.as_ref().map(|skin| skin.bone_poses()),
+                    part.instance.as_ref().map(blend_weights_of).unwrap_or_default(),
                 ));
             }
         }
@@ -666,6 +673,13 @@ impl PixelSprite {
             }
         }
     }
+}
+
+/// Blend shape weights of a mesh instance (empty without blend shapes).
+fn blend_weights_of(instance: &Gd<MeshInstance3D>) -> Vec<f32> {
+    (0..instance.get_blend_shape_count())
+        .map(|i| instance.get_blend_shape_value(i))
+        .collect()
 }
 
 /// Node3D parents of the geometry up to the target (excluded), None if a

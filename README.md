@@ -35,7 +35,8 @@ nodes and nodes of `excluded_classes` (e.g. effects played on a
 character). The meshes stay in the tree (they may animate) but aren't
 drawn; removing the renderer draws them again. Skinned meshes are posed on
 the CPU (their arrays are read once per mesh), so skeleton animations
-show; blend shapes don't.
+show; so do blend shapes (the mesh instance's blend shape weights are mixed
+in on the CPU too, a changed weight renders the sprite again).
 
 ## Per sprite tint
 
