@@ -100,6 +100,13 @@ pub struct PixelSprite {
     #[export(enum = (Multiply = 0, Overlay = 1, Screen = 2, SoftLight = 3, Color = 4))]
     #[var(set = set_tint_mode)]
     tint_mode: i32,
+
+    /// Whether the sprite fades out inside the renderer's see-through circle
+    /// where it's in front of the circle's center (e.g. trees, walls; not
+    /// the characters), see [member PixelSpriteRenderer.see_through_origin].
+    #[export]
+    #[var(set = set_see_through)]
+    see_through: bool,
 }
 
 /// Mesh of the body with what checking it needs, found when the body is
@@ -232,6 +239,14 @@ impl PixelSprite {
         self.apply_tint();
     }
 
+    #[func]
+    pub fn set_see_through(&mut self, see_through: bool) {
+        self.see_through = see_through;
+        if let Some(quad) = &mut self.quad {
+            quad.set_instance_shader_parameter("see_through", &see_through.to_variant());
+        }
+    }
+
     /// Distance along the ray (of the viewport's camera) to the pixel of the
     /// sprite it crosses, INF if it misses the sprite. Picks the body pixel
     /// perfect, outline included.
@@ -358,6 +373,7 @@ impl PixelSprite {
         quad.set_visible(false);
         quad.set_instance_shader_parameter("highlight_color", &self.highlight.to_variant());
         Self::set_tint_parameters(&mut quad, self.tint_color, self.tint_angle, self.tint_mode);
+        quad.set_instance_shader_parameter("see_through", &self.see_through.to_variant());
         let mut shadow = MeshInstance3D::new_alloc();
         shadow.set_cast_shadows_setting(ShadowCastingSetting::SHADOWS_ONLY);
         self.quad = Some(quad.clone());

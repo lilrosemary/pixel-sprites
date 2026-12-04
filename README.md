@@ -50,7 +50,19 @@ gradient bands like the rest of the sprite. To set it in a scene, put a
 `PixelSprite` node under the target (the renderer takes it over instead of
 adding its own), e.g. with a script picking a tint per instance.
 
-## Settings
+## See-through circle
+
+Sprites that may hide something (trees, walls; not the characters) can
+fade out around it: set `PixelSprite.see_through` (e.g. on a `PixelSprite`
+put in the prop's scene) and move `PixelSpriteRenderer.see_through_origin`
+to a floor point under what must stay visible, e.g. every frame under the
+player (cheap: only that shader parameter is set). Pixels of those sprites
+higher than the origin and in front of the circle's center
+(`see_through_center_height` above it) are dithered away, in sprite pixels,
+within `see_through_radius` around the center on screen (world units at
+its depth), down to `see_through_opacity` in the middle. Off until the
+origin is first set or with radius 0.
+
 
 Every property of `PixelSpriteRenderer` can be changed while running (see
 the editor's help for each):
@@ -65,6 +77,7 @@ the editor's help for each):
 | Light | `light_steps`, `light_dither`, `pixel_light`, `shadow_strength`, `light_ramp`, `self_light`, `rim_color`, `rim_direction` |
 | Color | `saturation`, `color_levels`, `palette` |
 | Highlight | `highlight_fill`, `highlight_rim`, `highlight_pulse`, `highlight_pulse_speed`, `highlight_whiten` |
+| See Through | `see_through_radius`, `see_through_center_height`, `see_through_opacity` (+ `see_through_origin`, not exported) |
 
 For stop-motion animation (a few stepped poses) use `update_interval = 0`:
 every frame each sprite checks whether its body's pose changed (about

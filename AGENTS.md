@@ -112,6 +112,13 @@ while running (`on_set` marks them, applied in the next `process`).
   materials) and does nothing while it's equal, so short intervals are
   cheap; the mesh list is rescanned when the renderer sees nodes added or
   removed under the target.
+- See-through circle: style parameters like the others, except
+  `see_through_origin`, which is meant to be set every frame: its setter
+  (and `on_set` skipping it) updates only that parameter on every material
+  (`SpriteCache::set_style_value`). Opt-in per sprite by the instance
+  uniform `see_through`. Its circle math is the hexworld addon's
+  see-through (`tile_material.gdshader`), so a project can drive both with
+  the same settings; keep them alike.
 - The cache is a plain Rust struct shared (`Rc<RefCell>`) by the renderer
   and its sprites, so sprites never bind the renderer. The renderer calls
   into sprites and adds nodes under a `base_mut()` guard (the tree's

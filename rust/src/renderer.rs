@@ -249,6 +249,36 @@ pub struct PixelSpriteRenderer {
     #[init(val = 0.5)]
     highlight_whiten: f64,
 
+    /// Radius of the circle around [member see_through_origin] in which
+    /// sprites with [member PixelSprite.see_through] fade out, in world units
+    /// measured at the circle center's depth. 0 disables it.
+    #[export_group(name = "See Through")]
+    #[export(range = (0., 5., 0.05, or_greater))]
+    #[init(val = 0.9)]
+    see_through_radius: f64,
+
+    /// Height of the circle's center above [member see_through_origin], e.g.
+    /// the middle of the player's body.
+    #[export(range = (0., 2., 0.05, or_greater))]
+    #[init(val = 0.4)]
+    see_through_center_height: f64,
+
+    /// Opacity of the sprites in the circle's center (dithered).
+    #[export(range = (0., 1., 0.01))]
+    #[init(val = 0.2)]
+    see_through_opacity: f64,
+
+    /// Floor point (e.g. under the player) that sprites with
+    /// [member PixelSprite.see_through] shouldn't hide: their pixels higher
+    /// than it and in front of the circle's center (see
+    /// [member see_through_center_height]) fade out within
+    /// [member see_through_radius] around it on screen. Disabled until set.
+    /// Cheap to set every frame.
+    #[var(set = set_see_through_origin)]
+    see_through_origin: Vector3,
+
+    see_through_active: bool,
+
     cache: Option<CacheRef>,
 
     /// Sprites by their targets.
@@ -285,6 +315,21 @@ impl PixelSpriteRenderer {
             .get(&target.instance_id())
             .filter(|sprite| sprite.is_instance_valid())
             .cloned()
+    }
+
+    #[func]
+    pub fn set_see_through_origin(&mut self, origin: Vector3) {
+        self.see_through_origin = origin;
+        let activated = !self.see_through_active;
+        self.see_through_active = true;
+        if activated {
+            self.settings_dirty = true;
+        } else if let Some(cache) = &self.cache {
+            // only this parameter, not all the settings
+            cache
+                .borrow_mut()
+                .set_style_value("see_through_origin".into(), origin.to_variant());
+        }
     }
 
     /// All sprites the renderer added.
@@ -472,9 +517,12 @@ impl INode for PixelSpriteRenderer {
         }
     }
 
-    fn on_set(&mut self, _property: StringName, _value: Variant) -> bool {
-        // the setting itself is stored by the default setter
-        self.settings_dirty = true;
+    fn on_set(&mut self, property: StringName, _value: Variant) -> bool {
+        // the setting itself is stored by the default setter, the origin
+        // (set every frame) only updates its own parameter
+        if property != "see_through_origin" {
+            self.settings_dirty = true;
+        }
         false
     }
 }
@@ -587,6 +635,17 @@ impl PixelSpriteRenderer {
             ("highlight_pulse".into(), self.highlight_pulse.to_variant()),
             ("highlight_pulse_speed".into(), self.highlight_pulse_speed.to_variant()),
             ("highlight_whiten".into(), self.highlight_whiten.to_variant()),
+            (
+                "see_through_enabled".into(),
+                (self.see_through_active && self.see_through_radius > 0.).to_variant(),
+            ),
+            ("see_through_origin".into(), self.see_through_origin.to_variant()),
+            ("see_through_radius".into(), self.see_through_radius.to_variant()),
+            (
+                "see_through_center_height".into(),
+                self.see_through_center_height.to_variant(),
+            ),
+            ("see_through_opacity".into(), self.see_through_opacity.to_variant()),
         ];
         let mut cache = cache.borrow_mut();
         cache.settings = settings;

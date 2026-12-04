@@ -693,6 +693,19 @@ impl SpriteCache {
         }
     }
 
+    /// Change one style parameter of all sprites (and new ones).
+    pub fn set_style_value(&mut self, param: StringName, value: Variant) {
+        match self.style.iter_mut().find(|(name, _)| *name == param) {
+            Some(entry) => entry.1 = value.clone(),
+            None => self.style.push((param.clone(), value.clone())),
+        }
+        for entry in self.entries.values() {
+            if let Some(mut material) = entry.borrow().material.clone() {
+                material.set_shader_parameter(&param, &value);
+            }
+        }
+    }
+
     /// Free expired sprites, store downloaded images.
     pub fn process(&mut self, delta: f64) {
         let downloads = std::mem::take(&mut *self.downloads.borrow_mut());

@@ -19,6 +19,11 @@ const float BAYER_4X4[16] = float[](
 	15., 7., 13., 5.
 );
 
+// Part of the see-through radius the fade spans at its edge
+const float SEE_THROUGH_EDGE = 0.35;
+// Pixels this little above the see-through origin stay (the floor)
+const float SEE_THROUGH_FLOOR_MARGIN = 0.01;
+
 const ivec2 NEIGHBOURS[4] = ivec2[](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
 
 uniform sampler2D color_texture : source_color, filter_nearest;
@@ -118,6 +123,20 @@ group_uniforms tint;
 instance uniform vec4 tint_color : source_color = vec4(0.);
 instance uniform float tint_angle = 1.5707964;
 instance uniform int tint_mode = 0;
+
+group_uniforms see_through;
+// See-through circle (PixelSpriteRenderer.see_through_*): pixels of sprites
+// with PixelSprite.see_through higher than see_through_origin (a floor point,
+// e.g. under the player) and in front of the circle's center
+// (see_through_center_height above the origin) fade out within
+// see_through_radius around the center on screen (world units at its depth)
+// down to see_through_opacity, dithered in sprite pixels
+instance uniform bool see_through = false;
+uniform bool see_through_enabled = false;
+uniform vec3 see_through_origin;
+uniform float see_through_radius = 0.9;
+uniform float see_through_center_height = 0.4;
+uniform float see_through_opacity = 0.2;
 
 // Position on the quad relative to the body's origin
 varying vec2 v_pos;
@@ -243,6 +262,29 @@ vec3 tint(vec3 albedo, ivec2 px, ivec2 size) {
 	}
 	return to_linear(mix(c, blended, amount));
 }
+
+// Opacity of a sprite pixel at view space `surface` (drawn on the quad at
+// `quad`) in the see-through circle, 1 outside it
+float see_through_alpha(vec3 surface, vec3 quad, mat4 view, mat4 inv_view, mat4 projection) {
+	vec3 world = (inv_view * vec4(surface, 1.)).xyz;
+	if (world.y <= see_through_origin.y + SEE_THROUGH_FLOOR_MARGIN) {
+		return 1.;
+	}
+	vec3 center = (view * vec4(see_through_origin + vec3(0., see_through_center_height, 0.), 1.)).xyz;
+	// only what's in front of the center hides it
+	if (surface.z <= center.z) {
+		return 1.;
+	}
+	vec4 frag_clip = projection * vec4(quad, 1.);
+	vec4 center_clip = projection * vec4(center, 1.);
+	// screen offset converted to world units at the center's depth, works
+	// for both orthogonal and perspective projection
+	vec2 ndc_offset = frag_clip.xy / frag_clip.w - center_clip.xy / center_clip.w;
+	vec2 offset = ndc_offset * center_clip.w / vec2(projection[0][0], projection[1][1]);
+	float fade = 1. - smoothstep(see_through_radius * (1. - SEE_THROUGH_EDGE), see_through_radius, length(offset));
+	return mix(1., see_through_opacity, fade);
+}
+
 
 // Saturation, palette and posterization applied to a body color
 vec3 stylize(vec3 albedo) {
@@ -413,6 +455,12 @@ void fragment() {
 	EMISSION = emission;
 	NORMAL = normal;
 	vec3 surface = QUAD_VERTEX + vec3(0., 0., depth);
+	if (see_through && see_through_enabled && !IN_SHADOW_PASS) {
+		float alpha = see_through_alpha(surface, QUAD_VERTEX, VIEW_MATRIX, INV_VIEW_MATRIX, PROJECTION_MATRIX);
+		if (alpha < 1. && !dither(alpha, vec2(px))) {
+			discard;
+		}
+	}
 	if (pixel_light) {
 		vec2 center = vec2(
 			rect.x + (float(px.x) + 0.5) / pixels_per_unit,
