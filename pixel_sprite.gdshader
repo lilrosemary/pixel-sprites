@@ -19,8 +19,6 @@ const float BAYER_4X4[16] = float[](
 	15., 7., 13., 5.
 );
 
-// Part of the see-through radius the fade spans at its edge
-const float SEE_THROUGH_EDGE = 0.35;
 // Pixels this little above the see-through origin stay (the floor)
 const float SEE_THROUGH_FLOOR_MARGIN = 0.01;
 
@@ -137,6 +135,8 @@ uniform vec3 see_through_origin;
 uniform float see_through_radius = 0.9;
 uniform float see_through_center_height = 0.4;
 uniform float see_through_opacity = 0.2;
+// Outer part of the radius the fade spans
+uniform float see_through_edge = 0.35;
 
 // Position on the quad relative to the body's origin
 varying vec2 v_pos;
@@ -281,7 +281,7 @@ float see_through_alpha(vec3 surface, vec3 quad, mat4 view, mat4 inv_view, mat4 
 	// for both orthogonal and perspective projection
 	vec2 ndc_offset = frag_clip.xy / frag_clip.w - center_clip.xy / center_clip.w;
 	vec2 offset = ndc_offset * center_clip.w / vec2(projection[0][0], projection[1][1]);
-	float fade = 1. - smoothstep(see_through_radius * (1. - SEE_THROUGH_EDGE), see_through_radius, length(offset));
+	float fade = 1. - smoothstep(see_through_radius * (1. - see_through_edge), see_through_radius, length(offset));
 	return mix(1., see_through_opacity, fade);
 }
 

@@ -268,6 +268,13 @@ pub struct PixelSpriteRenderer {
     #[init(val = 0.2)]
     see_through_opacity: f64,
 
+    /// Outer part of [member see_through_radius] over which the sprites fade
+    /// from fully opaque to [member see_through_opacity] (dithered); inside
+    /// it they are at that opacity.
+    #[export(range = (0.01, 1., 0.01))]
+    #[init(val = 0.35)]
+    see_through_edge: f64,
+
     /// Floor point (e.g. under the player) that sprites with
     /// [member PixelSprite.see_through] shouldn't hide: their pixels higher
     /// than it and in front of the circle's center (see
@@ -646,6 +653,7 @@ impl PixelSpriteRenderer {
                 self.see_through_center_height.to_variant(),
             ),
             ("see_through_opacity".into(), self.see_through_opacity.to_variant()),
+            ("see_through_edge".into(), self.see_through_edge.to_variant()),
         ];
         let mut cache = cache.borrow_mut();
         cache.settings = settings;

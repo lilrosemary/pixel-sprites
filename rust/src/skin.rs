@@ -103,7 +103,11 @@ impl SkinSource {
             .map(|(w, shape)| (*w, shape))
             .collect();
         if active.is_empty() {
-            return (surface.vertices.clone(), surface.normals.clone(), surface.tangents.clone());
+            return (
+                surface.vertices.clone(),
+                surface.normals.clone(),
+                surface.tangents.clone(),
+            );
         }
         let base_weight = if self.relative {
             1.
@@ -115,7 +119,11 @@ impl SkinSource {
                 .enumerate()
                 .map(|(i, b)| {
                     active.iter().fold(*b * base_weight, |acc, (w, shape)| {
-                        acc + pick(shape).get(i).copied().unwrap_or(if self.relative { Vector3::ZERO } else { *b }) * *w
+                        acc + pick(shape)
+                            .get(i)
+                            .copied()
+                            .unwrap_or(if self.relative { Vector3::ZERO } else { *b })
+                            * *w
                     })
                 })
                 .collect()
@@ -135,7 +143,12 @@ impl SkinSource {
                     return *b; // binormal sign
                 }
                 active.iter().fold(*b * base_weight, |acc, (w, shape)| {
-                    acc + shape.tangents.get(i).copied().unwrap_or(if self.relative { 0. } else { *b }) * *w
+                    acc + shape
+                        .tangents
+                        .get(i)
+                        .copied()
+                        .unwrap_or(if self.relative { 0. } else { *b })
+                        * *w
                 })
             })
             .collect();
