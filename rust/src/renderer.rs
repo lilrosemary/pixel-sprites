@@ -2,8 +2,12 @@
 
 use std::collections::HashMap;
 
+use godot::classes::image::Format;
 use godot::classes::notify::NodeNotification;
-use godot::classes::{INode, Input, InputEvent, InputEventMouse, InputEventMouseMotion, Node3D, Texture2D, Time};
+use godot::classes::{
+    Curve, INode, Image, ImageTexture, Input, InputEvent, InputEventMouse, InputEventMouseMotion, Node3D, Texture2D,
+    Time,
+};
 use godot::prelude::*;
 
 use crate::cache::{CacheRef, MAX_OUTLINE_WIDTH, Settings, SpriteCache};
@@ -275,6 +279,13 @@ pub struct PixelSpriteRenderer {
     #[init(val = 0.35)]
     see_through_edge: f64,
 
+    /// Opacity of the sprites (y, 0 to 1) by their distance from the
+    /// circle's center as a part of [member see_through_radius] (x, 0 to 1),
+    /// dithered. Replaces [member see_through_opacity] and
+    /// [member see_through_edge] when set. Edits apply at once.
+    #[export]
+    see_through_curve: Option<Gd<Curve>>,
+
     /// Floor point (e.g. under the player) that sprites with
     /// [member PixelSprite.see_through] shouldn't hide: their pixels higher
     /// than it and in front of the circle's center (see
@@ -322,6 +333,13 @@ impl PixelSpriteRenderer {
             .get(&target.instance_id())
             .filter(|sprite| sprite.is_instance_valid())
             .cloned()
+    }
+
+    /// Re-apply all settings in the next process, e.g. after the
+    /// [member see_through_curve] changed.
+    #[func]
+    fn mark_settings_dirty(&mut self) {
+        self.settings_dirty = true;
     }
 
     #[func]
@@ -524,7 +542,19 @@ impl INode for PixelSpriteRenderer {
         }
     }
 
-    fn on_set(&mut self, property: StringName, _value: Variant) -> bool {
+    fn on_set(&mut self, property: StringName, value: Variant) -> bool {
+        if property == "see_through_curve" {
+            // the curve's own edits re-apply the settings too
+            let callable = self.to_gd().callable("mark_settings_dirty");
+            if let Some(mut old) = self.see_through_curve.clone()
+                && old.is_connected("changed", &callable)
+            {
+                old.disconnect("changed", &callable);
+            }
+            if let Ok(mut curve) = value.try_to::<Gd<Curve>>() {
+                curve.connect("changed", &callable);
+            }
+        }
         // the setting itself is stored by the default setter, the origin
         // (set every frame) only updates its own parameter
         if property != "see_through_origin" {
@@ -598,6 +628,7 @@ impl PixelSpriteRenderer {
 
     /// Pass the settings to the cache and the look to its sprites.
     fn apply_settings(&mut self) {
+        let see_through_curve = self.see_through_curve.as_ref().and_then(bake_see_through_curve);
         self.settings_dirty = false;
         let Some(cache) = self.cache.clone() else {
             return;
@@ -654,6 +685,8 @@ impl PixelSpriteRenderer {
             ),
             ("see_through_opacity".into(), self.see_through_opacity.to_variant()),
             ("see_through_edge".into(), self.see_through_edge.to_variant()),
+            ("use_see_through_curve".into(), see_through_curve.is_some().to_variant()),
+            ("see_through_curve".into(), see_through_curve.to_variant()),
         ];
         let mut cache = cache.borrow_mut();
         cache.settings = settings;
@@ -793,4 +826,26 @@ impl PixelSpriteRenderer {
 fn phase(id: InstanceId) -> f64 {
     let hash = (id.to_i64() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54;
     hash as f64 / 1024.
+}
+
+/// Width of the texture a see-through curve is baked into.
+const SEE_THROUGH_CURVE_WIDTH: usize = 256;
+
+/// `curve` sampled over 0..1 into a one row R8 texture (float textures
+/// can't be filtered on WebGL 2).
+fn bake_see_through_curve(curve: &Gd<Curve>) -> Option<Gd<ImageTexture>> {
+    let data: Vec<u8> = (0..SEE_THROUGH_CURVE_WIDTH)
+        .map(|i| {
+            let x = i as f32 / (SEE_THROUGH_CURVE_WIDTH - 1) as f32;
+            (curve.sample_baked(x).clamp(0., 1.) * 255.).round() as u8
+        })
+        .collect();
+    let image = Image::create_from_data(
+        SEE_THROUGH_CURVE_WIDTH as i32,
+        1,
+        false,
+        Format::R8,
+        &PackedByteArray::from(data.as_slice()),
+    )?;
+    ImageTexture::create_from_image(&image)
 }

@@ -137,6 +137,10 @@ uniform float see_through_center_height = 0.4;
 uniform float see_through_opacity = 0.2;
 // Outer part of the radius the fade spans
 uniform float see_through_edge = 0.35;
+// Opacity by distance from the center over the radius (0 to 1), baked from
+// a Curve, replaces see_through_opacity and see_through_edge when used.
+uniform sampler2D see_through_curve : filter_linear, repeat_disable;
+uniform bool use_see_through_curve = false;
 
 // Position on the quad relative to the body's origin
 varying vec2 v_pos;
@@ -263,6 +267,21 @@ vec3 tint(vec3 albedo, ivec2 px, ivec2 size) {
 	return to_linear(mix(c, blended, amount));
 }
 
+// Opacity at `distance` from the see-through circle's center, 1 outside.
+float see_through_opacity_at(float distance) {
+	if (distance >= see_through_radius) {
+		return 1.;
+	}
+	if (use_see_through_curve) {
+		// texel centers, so 0 and 1 hit the curve's ends
+		float x = distance / see_through_radius;
+		float width = float(textureSize(see_through_curve, 0).x);
+		return texture(see_through_curve, vec2((x * (width - 1.) + 0.5) / width, 0.5)).r;
+	}
+	float fade = 1. - smoothstep(see_through_radius * (1. - see_through_edge), see_through_radius, distance);
+	return mix(1., see_through_opacity, fade);
+}
+
 // Opacity of a sprite pixel at view space `surface` (drawn on the quad at
 // `quad`) in the see-through circle, 1 outside it
 float see_through_alpha(vec3 surface, vec3 quad, mat4 view, mat4 inv_view, mat4 projection) {
@@ -281,8 +300,7 @@ float see_through_alpha(vec3 surface, vec3 quad, mat4 view, mat4 inv_view, mat4 
 	// for both orthogonal and perspective projection
 	vec2 ndc_offset = frag_clip.xy / frag_clip.w - center_clip.xy / center_clip.w;
 	vec2 offset = ndc_offset * center_clip.w / vec2(projection[0][0], projection[1][1]);
-	float fade = 1. - smoothstep(see_through_radius * (1. - see_through_edge), see_through_radius, length(offset));
-	return mix(1., see_through_opacity, fade);
+	return see_through_opacity_at(length(offset));
 }
 
 

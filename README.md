@@ -62,7 +62,9 @@ higher than the origin and in front of the circle's center
 (`see_through_center_height` above it) are dithered away, in sprite pixels,
 within `see_through_radius` around the center on screen (world units at
 its depth), down to `see_through_opacity` inside its outer
-`see_through_edge` part of the radius. Off until the
+`see_through_edge` part of the radius, or by `see_through_curve` (a
+`Curve`: opacity by distance from the center as a part of the radius,
+both 0 to 1). Off until the
 origin is first set or with radius 0.
 
 
@@ -79,7 +81,7 @@ the editor's help for each):
 | Light | `light_steps`, `light_dither`, `pixel_light`, `shadow_strength`, `light_ramp`, `self_light`, `rim_color`, `rim_direction` |
 | Color | `saturation`, `color_levels`, `palette` |
 | Highlight | `highlight_fill`, `highlight_rim`, `highlight_pulse`, `highlight_pulse_speed`, `highlight_whiten` |
-| See Through | `see_through_radius`, `see_through_center_height`, `see_through_opacity`, `see_through_edge` (+ `see_through_origin`, not exported) |
+| See Through | `see_through_radius`, `see_through_center_height`, `see_through_opacity`, `see_through_edge`, `see_through_curve` (+ `see_through_origin`, not exported) |
 
 For stop-motion animation (a few stepped poses) use `update_interval = 0`:
 every frame each sprite checks whether its body's pose changed (about
