@@ -113,7 +113,8 @@ group_uniforms tint;
 // Per sprite (PixelSprite.tint_*): color blended over the body as a gradient
 // across the sprite, from full strength (alpha) on the side `tint_angle`
 // points to (radians, screen space, 0 = right, PI / 2 = up) to none on the
-// opposite side; `tint_mode`: 0 multiply, 1 overlay, 2 screen, 3 soft light
+// opposite side; `tint_mode`: 0 multiply, 1 overlay, 2 screen, 3 soft light,
+// 4 color (the tint's hue and saturation, the body's luminosity)
 instance uniform vec4 tint_color : source_color = vec4(0.);
 instance uniform float tint_angle = 1.5707964;
 instance uniform int tint_mode = 0;
@@ -223,6 +224,20 @@ vec3 tint(vec3 albedo, ivec2 px, ivec2 size) {
 		blended = 1. - (1. - c) * (1. - t);
 	} else if (tint_mode == 3) {
 		blended = (1. - 2. * t) * c * c + 2. * t * c;
+	} else if (tint_mode == 4) {
+		// W3C "color" blend: SetLum(tint, Lum(body)), clipped into gamut
+		const vec3 LUM = vec3(0.3, 0.59, 0.11);
+		float l = dot(c, LUM);
+		blended = t + (l - dot(t, LUM));
+		float lum = dot(blended, LUM);
+		float lo = min(blended.r, min(blended.g, blended.b));
+		float hi = max(blended.r, max(blended.g, blended.b));
+		if (lo < 0.) {
+			blended = lum + (blended - lum) * lum / max(lum - lo, 1e-5);
+		}
+		if (hi > 1.) {
+			blended = lum + (blended - lum) * (1. - lum) / max(hi - lum, 1e-5);
+		}
 	} else {
 		blended = c * t;
 	}

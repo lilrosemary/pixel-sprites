@@ -43,7 +43,8 @@ A `PixelSprite` can blend a color over its sprite as a gradient:
 `tint_color` (alpha = strength on the full side, transparent = off),
 `tint_angle` (screen direction of the full side in degrees, 0 = right,
 90 = up; it fades to nothing on the opposite side) and `tint_mode`
-(multiply, overlay, screen, soft light). It's applied to the body's colors
+(multiply, overlay, screen, soft light, color: the tint's hue and
+saturation with the body's luminosity, recoloring it keeping the shading). It's applied to the body's colors
 before the renderer's color settings (saturation, levels, palette), so the
 gradient bands like the rest of the sprite. To set it in a scene, put a
 `PixelSprite` node under the target (the renderer takes it over instead of

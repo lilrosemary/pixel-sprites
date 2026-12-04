@@ -94,8 +94,10 @@ pub struct PixelSprite {
     #[init(val = 90.)]
     tint_angle: f32,
 
-    /// How the tint is blended: multiply, overlay, screen or soft light.
-    #[export(enum = (Multiply = 0, Overlay = 1, Screen = 2, SoftLight = 3))]
+    /// How the tint is blended: multiply, overlay, screen, soft light or
+    /// color (the tint's hue and saturation with the body's luminosity: recolors
+    /// keeping the shading).
+    #[export(enum = (Multiply = 0, Overlay = 1, Screen = 2, SoftLight = 3, Color = 4))]
     #[var(set = set_tint_mode)]
     tint_mode: i32,
 }
