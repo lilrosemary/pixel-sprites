@@ -107,7 +107,7 @@ while running (`on_set` marks them, applied in the next `process`).
   one `ArrayMesh`, one surface per material, cached by the meshes alone for
   any camera). Picking snaps the ray to the screen pixel center, as the
   shader decides there.
-- Sprites are cached by a pose key (scene, camera rotation relative to the
+- Sprites are cached by a pose key (scene, meshes, camera rotation relative to the
   target, rounded mesh transforms), shared by all targets in it and kept
   `keep_time` after their last use. The target's own rotation re-renders at
   once, camera rotation and animations only on `update_sprite` (every
