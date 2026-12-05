@@ -192,10 +192,15 @@ impl Pose {
     pub fn new(source: String, pixels_per_unit: f32, camera_basis: Basis, parts: Vec<Part>) -> Self {
         let mut values = Vec::new();
         for part in &parts {
-            // the mesh itself: bodies of one scene may wear different meshes
-            // in the same place (hair, equipment variants)
+            // the meshes and materials themselves: bodies of one scene may
+            // wear different ones in the same place (hair, its colour,
+            // equipment variants)
             let mesh = part.mesh.instance_id().to_i64();
             values.extend([mesh as i32, (mesh >> 32) as i32]);
+            for surface in 0..part.mesh.get_surface_count() {
+                let material = part.material(surface).map_or(0, |m| m.instance_id().to_i64());
+                values.extend([material as i32, (material >> 32) as i32]);
+            }
             values.push(part.casts_shadow as i32);
             append_basis(&mut values, part.transform.basis, 64.);
             let origin = part.transform.origin;

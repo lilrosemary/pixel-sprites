@@ -110,7 +110,7 @@ fewer sprites to render and keep.
 
 ## How it renders
 
-Sprites are cached by pose (scene of the body, its meshes, camera rotation relative to
+Sprites are cached by pose (scene of the body, its meshes and materials, camera rotation relative to
 it, rounded mesh transforms), shared by all bodies in that pose and kept
 `keep_time` after their last use. All sprites requested in a frame are
 rendered in one pass into an atlas: colors lit by white ambient light only
