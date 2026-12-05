@@ -16,4 +16,6 @@ android.debug.arm64 = "res://addons/pixel_sprites/rust/target/aarch64-linux-andr
 android.release.arm64 = "res://addons/pixel_sprites/rust/target/aarch64-linux-android/release/libpixel_sprites.so"
 android.debug.x86_64 = "res://addons/pixel_sprites/rust/target/x86_64-linux-android/debug/libpixel_sprites.so"
 android.release.x86_64 = "res://addons/pixel_sprites/rust/target/x86_64-linux-android/release/libpixel_sprites.so"
+web.debug.wasm32 = "res://addons/pixel_sprites/rust/target/wasm32-unknown-emscripten/debug/pixel_sprites.wasm"
+web.release.wasm32 = "res://addons/pixel_sprites/rust/target/wasm32-unknown-emscripten/release/pixel_sprites.wasm"
 

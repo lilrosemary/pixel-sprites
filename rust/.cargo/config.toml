@@ -1,0 +1,22 @@
+# Web build (single-threaded, Godot export with Extensions Support on and
+# Thread Support off), see the godot-rust book "Export to Web":
+#   source ~/projects/emsdk/emsdk_env.sh
+#   cargo +nightly build -Zbuild-std=std,panic_abort --target wasm32-unknown-emscripten
+# RUSTFLAGS in the environment would replace these flags.
+[target.wasm32-unknown-emscripten]
+rustflags = [
+    "-C", "link-args=-sSIDE_MODULE=2",
+    "-C", "llvm-args=-enable-emscripten-cxx-exceptions=0",
+    # several Rust extensions are loaded into the same game
+    "-Z", "default-visibility=hidden",
+    "-Z", "link-native-libraries=no",
+    # gdext can't catch panics in wasm anyway: abort without wasm exception
+    # handling (replaces `-Z emscripten-wasm-eh=false`, gone from nightly),
+    # whose tag imports the Godot templates can't link
+    "-C", "panic=abort",
+    "-C", "target-feature=-exception-handling",
+]
+
+[env]
+# api-custom (wasm builds only) dumps the API of this Godot binary
+GDRUST_GODOT_BIN = "/usr/bin/godot"
