@@ -6,7 +6,7 @@ use godot::classes::object::ConnectFlags;
 use godot::classes::sub_viewport::UpdateMode;
 use godot::classes::{
     AnimationPlayer, Camera3D, ClassDb, DirectionalLight3D, Engine, Environment, ISubViewport, Image, ImageTexture,
-    Mesh, MeshInstance3D, Node3D, PackedScene, RenderingServer, SceneTree, SubViewport, WorldEnvironment,
+    Mesh, MeshInstance3D, Node3D, PackedScene, RenderingServer, SceneTree, SubViewport, Window, WorldEnvironment,
 };
 use godot::prelude::*;
 
@@ -130,7 +130,11 @@ impl PixelSpriteIcon {
         let tree = Engine::singleton()
             .get_main_loop()
             .and_then(|main| main.try_cast::<SceneTree>().ok());
-        match tree.and_then(|tree| tree.get_root()) {
+        // `.into()`: `get_root()` is an Option with the prebuilt API
+        // (native), a plain Gd with api-custom (the wasm build)
+        #[allow(clippy::useless_conversion)]
+        let root: Option<Gd<Window>> = tree.and_then(|tree| tree.get_root().into());
+        match root {
             Some(mut root) => {
                 root.call_deferred("add_child", &[icon.to_variant()]);
             }
