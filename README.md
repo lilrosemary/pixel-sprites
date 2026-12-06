@@ -97,6 +97,14 @@ fewer sprites to render and keep.
 
 - `PixelSprite.set_highlight(color)` lights the body (e.g. a selected
   target), alpha is the strength.
+- `PixelSprite.outline_color` / `outline_width` (1 or 2): the sprite's own
+  outline, drawn around the body's outline (the renderer's) in sprite
+  pixels, e.g. white around the targeted NPC. Transparent = off (default),
+  alpha below 1 dithers it. Independent of the highlight (a damage flash
+  shows with it) and of tint and color settings. Drawn by the quad's shader
+  from the cached sprite (the sprites have room for it), so toggling it
+  renders nothing again and costs nothing while off; another body in front
+  covers it like the body.
 - `PixelSprite.intersect_ray(origin, direction)` picks the body by its
   pixels (outline included): distance along the camera ray or `INF`.
   Collision shapes of the body don't match the sprite, use this instead.
@@ -107,6 +115,47 @@ fewer sprites to render and keep.
   `get_hovered()`, `get_cached_sprite_count()`, `get_render_stats()`
   (time spent per kind of work, for profiling). A target can find its
   sprite through `child_entered_tree` (it's a `PixelSprite` child).
+
+## Icons: a single sprite to an image
+
+`PixelSpriteIcon` renders one sprite of a body to an `Image`, e.g. an
+inventory icon of an equipment model, at runtime and without a level's
+renderer: the body goes alone into a transparent `SubViewport` with a world
+of its own (orthogonal camera, a directional light, ambient light) and a
+`PixelSpriteRenderer` of its own, so it looks like the game's sprites.
+It takes a few frames; `finished(image)` gives the image (RGBA8,
+transparent background, null on failure), then the icon frees itself and
+the body.
+
+```gdscript
+var icon := PixelSpriteIcon.render(load("res://axe_female.glb"), Vector2i(48, 48))
+var image: Image = await icon.finished
+texture_rect.texture = ImageTexture.create_from_image(image)
+
+# or configured before it enters the tree
+var icon := PixelSpriteIcon.new()
+icon.body = model                  # PackedScene, Node3D (taken over), Mesh or [Mesh]
+icon.size = Vector2i(64, 64)
+icon.yaw = 30.0                    # degrees, 0 = from the front (+Z)
+icon.pitch = 30.0                  # degrees down onto the body
+icon.renderer_settings = $PixelSpriteRenderer   # copy a level's look
+icon.animation = &"attack"         # optional pose on the body's AnimationPlayer
+icon.animation_time = 0.0
+add_child(icon)
+var image: Image = await icon.finished
+```
+
+- `pixels_per_unit` 0 (default) fits the body into the image minus
+  `padding` pixels: a first render measures it (read back), the second is
+  drawn at the largest whole pixels per unit that fits. The body is centred
+  by its pixels.
+- Without `animation` the body is drawn as it is (rest pose of a model's
+  skeleton); tints, materials and blend shapes are the body's own, so set
+  them on the node before handing it over.
+- `outline_color` (the sprite's outline), `light_energy`, `ambient_energy`.
+- Each icon reads its viewport back (a GPU stall, fine for occasional
+  icons): cache the images (e.g. per item and colours), don't render
+  icons every frame.
 
 ## How it renders
 

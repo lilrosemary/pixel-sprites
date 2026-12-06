@@ -12,12 +12,20 @@ render_mode cull_disabled, diffuse_lambert, specular_disabled;
 // sync with OUTLINE_ALPHA in rust/src/cache.rs)
 const float OUTLINE_ALPHA = 0.5;
 
+// Widest outline in pixels (MAX_OUTLINE_WIDTH in rust/src/cache.rs)
+const int MAX_OUTLINE_WIDTH = 3;
+
 const float BAYER_4X4[16] = float[](
 	0., 8., 2., 10.,
 	12., 4., 14., 6.,
 	3., 11., 1., 9.,
 	15., 7., 13., 5.
 );
+
+// Widest per sprite outline in sprite pixels (keep in sync with
+// MAX_SPRITE_OUTLINE_WIDTH in rust/src/cache.rs, the sprites' margin has room
+// for it around the widest outline)
+const int MAX_SPRITE_OUTLINE_WIDTH = 2;
 
 // Pixels this little above the see-through origin stay (the floor)
 const float SEE_THROUGH_FLOOR_MARGIN = 0.01;
@@ -111,6 +119,13 @@ uniform float highlight_rim : hint_range(0., 1.) = 0.75;
 uniform float highlight_pulse : hint_range(0., 1.) = 0.35;
 uniform float highlight_pulse_speed = 4.;
 uniform float highlight_whiten : hint_range(0., 1.) = 0.5;
+
+group_uniforms sprite_outline;
+// Per sprite (PixelSprite.outline_*): a second outline around the body's
+// outline (e.g. a selected target), in sprite pixels, its alpha dithering it,
+// transparent = none. Not affected by the highlight, tint or color settings.
+instance uniform vec4 sprite_outline_color : source_color = vec4(0.);
+instance uniform int sprite_outline_width = 1;
 
 group_uniforms tint;
 // Per sprite (PixelSprite.tint_*): color blended over the body as a gradient
@@ -401,14 +416,43 @@ void fragment() {
 			}
 		}
 		if (nearest > outline_width) {
-			discard;
+			// the sprite's own outline around that: body pixels within its
+			// width plus the outline's (in sprite pixels)
+			if (sprite_outline_color.a <= 0.) {
+				discard;
+			}
+			int inner = outline_width;
+			if (outline_in_screen_pixels) {
+				vec2 per_pixel = screen_step * vec2(size);
+				inner = int(ceil(float(outline_width) * max(per_pixel.x, per_pixel.y) - 0.001));
+			}
+			int reach = min(inner, MAX_OUTLINE_WIDTH) + clamp(sprite_outline_width, 0, MAX_SPRITE_OUTLINE_WIDTH);
+			bool found = false;
+			for (int y = -reach; y <= reach; y++) {
+				for (int x = -reach; x <= reach; x++) {
+					int distance = outline_corners ? max(abs(x), abs(y)) : abs(x) + abs(y);
+					if (distance == 0 || distance > reach) {
+						continue;
+					}
+					ivec2 other_px = px + ivec2(x, y);
+					if (fetch_color(other_px).a > OUTLINE_ALPHA) {
+						found = true;
+						depth = max(depth, data_depth(fetch_data(other_px)));
+					}
+				}
+			}
+			if (!found || !dither(sprite_outline_color.a, vec2(px))) {
+				discard;
+			}
+			emission = sprite_outline_color.rgb;
+		} else {
+			vec3 outline = mix(outline_color.rgb, stylize(tint(body, px, size)) * outline_tint_shade, outline_tint);
+			float alpha = mix(outline_color.a, 1., highlight_color.a);
+			if (!dither(alpha, outline_in_screen_pixels ? FRAGCOORD.xy : vec2(px))) {
+				discard;
+			}
+			emission = mix(outline, highlight_color.rgb, highlight_color.a);
 		}
-		vec3 outline = mix(outline_color.rgb, stylize(tint(body, px, size)) * outline_tint_shade, outline_tint);
-		float alpha = mix(outline_color.a, 1., highlight_color.a);
-		if (!dither(alpha, outline_in_screen_pixels ? FRAGCOORD.xy : vec2(px))) {
-			discard;
-		}
-		emission = mix(outline, highlight_color.rgb, highlight_color.a);
 	} else {
 		if (alpha_dither ? !dither(color.a, vec2(px)) : color.a < 0.5) {
 			discard;

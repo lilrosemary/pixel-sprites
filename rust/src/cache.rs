@@ -61,11 +61,16 @@ pub const SPRITE_SHADER_PATH: &str = "res://addons/pixel_sprites/pixel_sprite.gd
 
 pub const DATA_SHADER_PATH: &str = "res://addons/pixel_sprites/pixel_sprite_data.gdshader";
 
-/// Empty pixels around the body (room for the widest outline).
-const MARGIN: i32 = 4;
-
 /// Widest outline in pixels.
 pub const MAX_OUTLINE_WIDTH: i32 = 3;
+
+/// Widest per sprite outline ([member PixelSprite.outline_width]) in sprite
+/// pixels (keep in sync with the shader).
+pub const MAX_SPRITE_OUTLINE_WIDTH: i32 = 2;
+
+/// Empty pixels around the body (room for the widest outline with the widest
+/// sprite outline around it).
+pub const MARGIN: i32 = MAX_OUTLINE_WIDTH + MAX_SPRITE_OUTLINE_WIDTH + 1;
 
 /// Biggest size of a sprite in pixels.
 const MAX_SIZE: i32 = 512;

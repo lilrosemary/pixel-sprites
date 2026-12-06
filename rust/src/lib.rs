@@ -4,11 +4,14 @@
 //! - [`PixelSpriteRenderer`](renderer::PixelSpriteRenderer) node choosing
 //!   the bodies, holding the settings and rendering the sprites (see
 //!   [`cache`]),
-//! - [`PixelSprite`](sprite::PixelSprite) sprite drawing one body.
+//! - [`PixelSprite`](sprite::PixelSprite) sprite drawing one body,
+//! - [`PixelSpriteIcon`](icon::PixelSpriteIcon) one sprite rendered to an
+//!   image.
 
 use godot::init::{ExtensionLibrary, gdextension};
 
 mod cache;
+mod icon;
 mod renderer;
 mod skin;
 mod sprite;

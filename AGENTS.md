@@ -126,6 +126,19 @@ while running (`on_set` marks them, applied in the next `process`).
   materials) and does nothing while it's equal, so short intervals are
   cheap; the mesh list is rescanned when the renderer sees nodes added or
   removed under the target.
+- Per sprite outline (`PixelSprite.outline_color` / `outline_width`):
+  instance uniforms `sprite_outline_*` of the quad shader; an empty pixel
+  that isn't the renderer's outline but has a body pixel within that
+  outline's width (in sprite pixels) plus the sprite outline's is drawn in
+  its color. Nothing is rendered again; `MARGIN` (empty pixels around every
+  sprite) has room for the widest outline plus `MAX_SPRITE_OUTLINE_WIDTH`.
+- `PixelSpriteIcon` (`icon.rs`, a SubViewport): a whole little scene (own
+  world, orthogonal camera, light, its own `PixelSpriteRenderer` copying a
+  template's stored properties, drawing only the body through group
+  `pixel_sprite_icon`), waits for `PixelSprite.is_current()`, frames the
+  camera on `get_sprite_rect()` so sprite pixels land on image pixels,
+  reads the viewport back after `frame_post_draw`. Fitting renders once at
+  64 pixels per unit to measure the body's used rect.
 - See-through circle: style parameters like the others, except
   `see_through_origin`, which is meant to be set every frame: its setter
   (and `on_set` skipping it) updates only that parameter on every material

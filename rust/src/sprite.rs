@@ -9,7 +9,7 @@ use godot::classes::geometry_instance_3d::ShadowCastingSetting;
 use godot::classes::{CsgShape3D, GeometryInstance3D, INode3D, Material, Mesh, MeshInstance3D, Node3D, Script};
 use godot::prelude::*;
 
-use crate::cache::{CacheRef, Entry, EntryRef, Part, Pose};
+use crate::cache::{CacheRef, Entry, EntryRef, MAX_SPRITE_OUTLINE_WIDTH, Part, Pose};
 use crate::skin;
 
 /// Pixel art sprite drawing its parent's body instead of its meshes, added
@@ -100,6 +100,22 @@ pub struct PixelSprite {
     #[export(enum = (Multiply = 0, Overlay = 1, Screen = 2, SoftLight = 3, Color = 4))]
     #[var(set = set_tint_mode)]
     tint_mode: i32,
+
+    /// Color of the sprite's own outline, drawn around the body's outline
+    /// (the renderer's) in sprite pixels, e.g. white around a selected
+    /// target. Transparent = none, alpha below 1 dithers it. Independent of
+    /// the highlight (both show at once) and cheap to toggle: it's drawn by
+    /// the quad, the sprite isn't rendered again.
+    #[export]
+    #[var(set = set_outline_color)]
+    #[init(val = Color::from_rgba(1., 1., 1., 0.))]
+    outline_color: Color,
+
+    /// Width of the sprite's own outline in sprite pixels.
+    #[export(range = (1., 2., 1.))]
+    #[var(set = set_outline_width)]
+    #[init(val = 1)]
+    outline_width: i32,
 
     /// Whether the sprite fades out inside the renderer's see-through circle
     /// where it's in front of the circle's center (e.g. trees, walls; not
@@ -243,6 +259,23 @@ impl PixelSprite {
     }
 
     #[func]
+    pub fn set_outline_color(&mut self, color: Color) {
+        self.outline_color = color;
+        if let Some(quad) = &mut self.quad {
+            quad.set_instance_shader_parameter("sprite_outline_color", &color.to_variant());
+        }
+    }
+
+    #[func]
+    pub fn set_outline_width(&mut self, width: i32) {
+        self.outline_width = width.clamp(1, MAX_SPRITE_OUTLINE_WIDTH);
+        let width = self.outline_width;
+        if let Some(quad) = &mut self.quad {
+            quad.set_instance_shader_parameter("sprite_outline_width", &width.to_variant());
+        }
+    }
+
+    #[func]
     pub fn set_see_through(&mut self, see_through: bool) {
         self.see_through = see_through;
         if let Some(quad) = &mut self.quad {
@@ -256,6 +289,30 @@ impl PixelSprite {
     #[func]
     pub fn intersect_ray(&mut self, origin: Vector3, direction: Vector3) -> f64 {
         self.intersect(origin, direction).map_or(f64::INFINITY, f64::from)
+    }
+
+    /// Whether the sprite shows the body's last captured pose: rendered,
+    /// nothing waiting to be rendered.
+    #[func]
+    pub fn is_current(&self) -> bool {
+        self.shown.is_some() && self.pending.is_none() && !self.needs_update
+    }
+
+    /// Rectangle of the shown sprite on its quad: position and size in world
+    /// units relative to the body's origin (x right, y up on the screen),
+    /// empty pixels around the body included. Empty while nothing shows.
+    #[func]
+    pub fn get_sprite_rect(&self) -> Rect2 {
+        self.shown
+            .as_ref()
+            .map_or(Rect2::default(), |shown| shown.borrow().rect)
+    }
+
+    /// Pixels per world unit the shown sprite was rendered at, 0 while
+    /// nothing shows.
+    #[func]
+    pub fn get_sprite_pixels_per_unit(&self) -> f32 {
+        self.shown.as_ref().map_or(0., |shown| shown.borrow().pixels_per_unit)
     }
 
     /// Whether the sprite may be seen: visible and within the frustum planes
@@ -377,6 +434,8 @@ impl PixelSprite {
         quad.set_instance_shader_parameter("highlight_color", &self.highlight.to_variant());
         Self::set_tint_parameters(&mut quad, self.tint_color, self.tint_angle, self.tint_mode);
         quad.set_instance_shader_parameter("see_through", &self.see_through.to_variant());
+        quad.set_instance_shader_parameter("sprite_outline_color", &self.outline_color.to_variant());
+        quad.set_instance_shader_parameter("sprite_outline_width", &self.outline_width.to_variant());
         let mut shadow = MeshInstance3D::new_alloc();
         shadow.set_cast_shadows_setting(ShadowCastingSetting::SHADOWS_ONLY);
         self.quad = Some(quad.clone());
