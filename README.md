@@ -122,12 +122,17 @@ and data (view space normal, depth from the origin,
   their own and their pixels for picking downloaded asynchronously.
 - Otherwise (Compatibility renderer, also on the web, or a separate render
   thread) nothing can be copied on the GPU and reading textures back stalls
-  it, so each pass renders into an atlas page of its own (one SubViewport,
-  colors above data), which its sprites are drawn from. A page lives while
-  any of its sprites does; freed pages' viewports are pooled. A page is
-  read back only for picking (`intersect_ray`, hover), once, when a ray
-  first comes near one of its sprites. `atlas_pages = true` uses pages with
-  the other renderers too (same image).
+  it, so sprites are rendered into atlas pages (SubViewports of 512 x 512
+  pixels of colors above as many of data) they're drawn from. Passes fill
+  the open page after what's already in it (a world keeping the
+  background), a full page is kept while any of its sprites lives, and the
+  sprites left in a closed page less than half full are copied on the GPU
+  into the open one (by the page's canvas, exact), so a few long-lived
+  sprites don't keep pages alive: about a page per 20-30 characters'
+  poses. Freed pages' viewports are pooled. A page is read back only for
+  picking (`intersect_ray`, hover), when a ray first comes near one of its
+  sprites. `atlas_pages = true` uses pages with the other renderers too
+  (same image).
 
 `pixel_sprite.gdshader` draws the quad:
 it writes the body's depth and light position, adds the outline, darkens

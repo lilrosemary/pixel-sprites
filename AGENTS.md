@@ -71,11 +71,19 @@ while running (`on_set` marks them, applied in the next `process`).
   downloaded asynchronously (`texture_get_data_async`, picking uses the
   previous sprite until then). Without a RenderingDevice on the main
   thread (Compatibility, separate render thread) or with `atlas_pages`
-  each pass renders into an atlas page of its own (one SubViewport, colors
-  above data, kept while a sprite uses it, freed ones pooled) the sprites
-  read their region of (shader uniforms `color_origin`, `data_origin`,
-  `sprite_size`); a page is read back only for picking, once, when a ray
-  first comes near one of its sprites (same image and picks as the GPU
+  sprites render into fixed-size atlas pages (`PAGE_WIDTH` x `PAGE_HEIGHT`
+  colors above as many data pixels, one SubViewport each) the sprites read
+  their region of (shader uniforms `color_origin`, `data_origin`,
+  `sprite_size`). Passes fill the open page (`Shelves`) after what's in it:
+  pages render in a world with `BgMode::KEEP` (the viewport's clear modes
+  don't clear then), a page's first pass in one with the clearing
+  environment (also clears pooled viewports). A full page is closed, kept
+  while a sprite uses it; every cleanup the live sprites of closed pages
+  under `MOVE_BELOW` full are moved: copied by `Sprite2D`s in the open
+  page's canvas (premultiplied blend over the empty area = exact texels),
+  their materials re-pointed in place when the pass is drawn. A page is
+  read back only for picking, when a ray first comes near one of its
+  sprites (again after more were added; same image and picks as the GPU
   path). gdext panics on engine calls from other threads, so no Rust code
   may run on the render thread.
 - Skinned meshes are posed on the CPU (`skin.rs`: arrays read once per

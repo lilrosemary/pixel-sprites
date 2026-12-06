@@ -388,8 +388,9 @@ impl PixelSpriteRenderer {
     /// milliseconds spent setting up passes (`setup_ms`), copying or reading
     /// back sprites (`read_ms`), creating materials (`finish_ms`) and posing
     /// skinned meshes (`skin_ms`), the last `atlas` size, atlas `pages`
-    /// created, `pages_reused` from the pool and `reads` of pages for picking,
-    /// and whether sprites are copied on the GPU (`gpu_copy`, otherwise atlas
+    /// created, `pages_reused` from the pool, `live_pages`, sprites `moved`
+    /// out of mostly empty pages and `reads` of pages for picking, and
+    /// whether sprites are copied on the GPU (`gpu_copy`, otherwise atlas
     /// pages are used).
     #[func]
     pub fn get_render_stats(&self) -> VarDictionary {
