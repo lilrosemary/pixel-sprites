@@ -105,6 +105,9 @@ fewer sprites to render and keep.
   from the cached sprite (the sprites have room for it), so toggling it
   renders nothing again and costs nothing while off; another body in front
   covers it like the body.
+- `PixelSprite.invalidate_geometry()`: call it after changing the
+  target's meshes (equipment attached, meshes swapped): rescans the body
+  and renders it again.
 - `PixelSprite.intersect_ray(origin, direction)` picks the body by its
   pixels (outline included): distance along the camera ray or `INF`.
   Collision shapes of the body don't match the sprite, use this instead.
