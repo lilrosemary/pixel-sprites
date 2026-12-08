@@ -41,6 +41,15 @@ pass `-c protocol.file.allow=always` to `git submodule update` and
 
 ## Rules
 
+- **No instance uniforms** (`instance uniform`, `set_instance_shader_parameter`)
+  for anything there can be more than a few of: the web export's engine
+  shaders declare `MAX_GLOBAL_SHADER_UNIFORMS 256`, every instance using
+  them takes 16 values, so only the first 16 such instances of the whole
+  scene (all addons and the game together) get their values, the others
+  read zeros, silently (Godot still reports 4096 slots and no error;
+  natively 256 instances work). Use material parameters instead (a
+  material per object where needed). Found 2026-12-08: the trap forest
+  rendered its tiles black in browsers.
 - Standalone: no code or files of any project, projects only configure
   the renderer's exports.
 - After Rust changes run `cargo clippy` and `cargo fmt` in `rust/`.
@@ -126,8 +135,16 @@ while running (`on_set` marks them, applied in the next `process`).
   materials) and does nothing while it's equal, so short intervals are
   cheap; the mesh list is rescanned when the renderer sees nodes added or
   removed under the target.
+- Every `PixelSprite` has its own quad material
+  (`SpriteCache::new_sprite_material`, kept up to date with the style by
+  the cache): per-sprite values (highlight, tint, outline, see-through) are
+  its parameters, the shown entry's images (textures, rect, depth range,
+  atlas origins) are copied onto it (`Entry::apply_to`) when a pose is
+  shown and again when the entry's `version` changes (moved to another
+  page). Entries have no materials. The data pass gets `depth_range`
+  through per-sprite copies of the data materials, freed with the pass.
 - Per sprite outline (`PixelSprite.outline_color` / `outline_width`):
-  instance uniforms `sprite_outline_*` of the quad shader; an empty pixel
+  parameters `sprite_outline_*` of the quad shader; an empty pixel
   that isn't the renderer's outline but has a body pixel within that
   outline's width (in sprite pixels) plus the sprite outline's is drawn in
   its color. Nothing is rendered again; `MARGIN` (empty pixels around every

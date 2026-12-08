@@ -6,7 +6,9 @@ use std::f32::consts::TAU;
 use godot::builtin::math::ApproxEq;
 use godot::classes::camera_3d::KeepAspect;
 use godot::classes::geometry_instance_3d::ShadowCastingSetting;
-use godot::classes::{CsgShape3D, GeometryInstance3D, INode3D, Material, Mesh, MeshInstance3D, Node3D, Script};
+use godot::classes::{
+    CsgShape3D, GeometryInstance3D, INode3D, Material, Mesh, MeshInstance3D, Node3D, Script, ShaderMaterial,
+};
 use godot::prelude::*;
 
 use crate::cache::{CacheRef, Entry, EntryRef, MAX_SPRITE_OUTLINE_WIDTH, Part, Pose};
@@ -40,6 +42,16 @@ pub struct PixelSprite {
     cache: Option<CacheRef>,
 
     quad: Option<Gd<MeshInstance3D>>,
+
+    /// The quad's own material: the shown pose's images (copied from its
+    /// entry) and this sprite's highlight, tint, outline and see-through as
+    /// material parameters. Not instance uniforms: the web export's shaders
+    /// hold only 256 instance uniform values, 16 instances with them in the
+    /// whole scene; the others read zeros.
+    material: Option<Gd<ShaderMaterial>>,
+
+    /// [`Entry::version`] of the shown entry copied to the material.
+    shown_version: u32,
 
     /// Casts the shadow of the shown sprite's pose.
     shadow: Option<Gd<MeshInstance3D>>,
@@ -230,9 +242,7 @@ impl PixelSprite {
     #[func]
     pub fn set_highlight(&mut self, color: Color) {
         self.highlight = color;
-        if let Some(quad) = &mut self.quad {
-            quad.set_instance_shader_parameter("highlight_color", &color.to_variant());
-        }
+        self.set_parameter("highlight_color", color.to_variant());
     }
 
     #[func]
@@ -261,26 +271,19 @@ impl PixelSprite {
     #[func]
     pub fn set_outline_color(&mut self, color: Color) {
         self.outline_color = color;
-        if let Some(quad) = &mut self.quad {
-            quad.set_instance_shader_parameter("sprite_outline_color", &color.to_variant());
-        }
+        self.set_parameter("sprite_outline_color", color.to_variant());
     }
 
     #[func]
     pub fn set_outline_width(&mut self, width: i32) {
         self.outline_width = width.clamp(1, MAX_SPRITE_OUTLINE_WIDTH);
-        let width = self.outline_width;
-        if let Some(quad) = &mut self.quad {
-            quad.set_instance_shader_parameter("sprite_outline_width", &width.to_variant());
-        }
+        self.set_parameter("sprite_outline_width", self.outline_width.to_variant());
     }
 
     #[func]
     pub fn set_see_through(&mut self, see_through: bool) {
         self.see_through = see_through;
-        if let Some(quad) = &mut self.quad {
-            quad.set_instance_shader_parameter("see_through", &see_through.to_variant());
-        }
+        self.set_parameter("see_through", see_through.to_variant());
     }
 
     /// Distance along the ray (of the viewport's camera) to the pixel of the
@@ -356,8 +359,14 @@ impl INode3D for PixelSprite {
             }
         }
         self.picked = None;
+        if let Some(material) = self.material.take()
+            && let Some(cache) = &self.cache
+        {
+            cache.borrow_mut().drop_sprite_material(&material);
+        }
         if let Some(quad) = &mut self.quad {
             quad.set_visible(false);
+            quad.set_material_override(Gd::<Material>::null_arg());
         }
         self.needs_update = true;
         self.target = None;
@@ -365,6 +374,7 @@ impl INode3D for PixelSprite {
 
     fn process(&mut self, _delta: f64) {
         self.show_pending_if_ready();
+        self.sync_shown();
         let Some(target) = &self.target else {
             return;
         };
@@ -412,16 +422,46 @@ impl PixelSprite {
     }
 
     fn apply_tint(&mut self) {
-        let (color, angle, mode) = (self.tint_color, self.tint_angle, self.tint_mode);
-        if let Some(quad) = &mut self.quad {
-            Self::set_tint_parameters(quad, color, angle, mode);
+        self.set_parameter("tint_color", self.tint_color.to_variant());
+        self.set_parameter("tint_angle", self.tint_angle.to_radians().to_variant());
+        self.set_parameter("tint_mode", self.tint_mode.to_variant());
+    }
+
+    /// Set a per-sprite parameter on the material (if there's one yet, else
+    /// it's set when the material is created).
+    fn set_parameter(&mut self, name: &str, value: Variant) {
+        if let Some(material) = &mut self.material {
+            material.set_shader_parameter(name, &value);
         }
     }
 
-    fn set_tint_parameters(quad: &mut Gd<MeshInstance3D>, color: Color, angle: f32, mode: i32) {
-        quad.set_instance_shader_parameter("tint_color", &color.to_variant());
-        quad.set_instance_shader_parameter("tint_angle", &angle.to_radians().to_variant());
-        quad.set_instance_shader_parameter("tint_mode", &mode.to_variant());
+    /// The sprite's material, created by the cache (it applies the style).
+    fn ensure_material(&mut self) -> Option<Gd<ShaderMaterial>> {
+        if self.material.is_none() {
+            let cache = self.cache.clone()?;
+            self.material = Some(cache.borrow_mut().new_sprite_material());
+            self.set_parameter("highlight_color", self.highlight.to_variant());
+            self.apply_tint();
+            self.set_parameter("see_through", self.see_through.to_variant());
+            self.set_parameter("sprite_outline_color", self.outline_color.to_variant());
+            self.set_parameter("sprite_outline_width", self.outline_width.to_variant());
+        }
+        self.material.clone()
+    }
+
+    /// Copy the shown entry's parameters again if it changed (moved).
+    fn sync_shown(&mut self) {
+        let Some(shown) = &self.shown else {
+            return;
+        };
+        let entry = shown.borrow();
+        if entry.version == self.shown_version {
+            return;
+        }
+        self.shown_version = entry.version;
+        if let Some(material) = &mut self.material {
+            entry.apply_to(material);
+        }
     }
 
     fn create_children(&mut self) {
@@ -431,11 +471,6 @@ impl PixelSprite {
         }
         quad.set_cast_shadows_setting(ShadowCastingSetting::OFF);
         quad.set_visible(false);
-        quad.set_instance_shader_parameter("highlight_color", &self.highlight.to_variant());
-        Self::set_tint_parameters(&mut quad, self.tint_color, self.tint_angle, self.tint_mode);
-        quad.set_instance_shader_parameter("see_through", &self.see_through.to_variant());
-        quad.set_instance_shader_parameter("sprite_outline_color", &self.outline_color.to_variant());
-        quad.set_instance_shader_parameter("sprite_outline_width", &self.outline_width.to_variant());
         let mut shadow = MeshInstance3D::new_alloc();
         shadow.set_cast_shadows_setting(ShadowCastingSetting::SHADOWS_ONLY);
         self.quad = Some(quad.clone());
@@ -455,11 +490,18 @@ impl PixelSprite {
         if let (Some(shown), Some(cache)) = (self.shown.take(), &self.cache) {
             cache.borrow_mut().release(&shown);
         }
+        let material = self.ensure_material();
         {
             let entry = pending.borrow();
+            self.shown_version = entry.version;
             if let Some(quad) = &mut self.quad {
-                match &entry.material {
-                    Some(material) => quad.set_material_override(material),
+                match material {
+                    Some(mut material) => {
+                        entry.apply_to(&mut material);
+                        if quad.get_material_override().is_none() {
+                            quad.set_material_override(&material);
+                        }
+                    }
                     None => quad.set_material_override(Gd::<Material>::null_arg()),
                 }
                 quad.set_custom_aabb(entry.aabb());

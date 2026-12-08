@@ -280,7 +280,10 @@ pub struct Entry {
     /// Textures of the sprite owned on the GPU path.
     color_rd: Rid,
     data_rd: Rid,
-    pub material: Option<Gd<ShaderMaterial>>,
+    /// Changes when the sprite's textures or place in them changed (moved
+    /// to another page): sprites showing it copy its parameters again, see
+    /// [`Entry::apply_to`].
+    pub version: u32,
     textures: Vec<Gd<Texture2D>>,
     /// Atlas page holding the images (page mode) and where in it.
     page: Option<PageRef>,
@@ -308,7 +311,7 @@ impl Default for Entry {
             size: Vector2i::ZERO,
             color_rd: Rid::Invalid,
             data_rd: Rid::Invalid,
-            material: None,
+            version: 0,
             textures: Vec::new(),
             page: None,
             moving: false,
@@ -322,6 +325,27 @@ impl Default for Entry {
 }
 
 impl Entry {
+    /// Set the shader parameters of this pose's images on a sprite's
+    /// material (each sprite has its own: per-sprite values are material
+    /// parameters, not instance uniforms, see `PixelSprite`).
+    pub fn apply_to(&self, material: &mut Gd<ShaderMaterial>) {
+        let [color, data] = self.textures.as_slice() else {
+            return;
+        };
+        let rect = self.rect;
+        material.set_shader_parameter("color_texture", &color.to_variant());
+        material.set_shader_parameter("data_texture", &data.to_variant());
+        let rect = Vector4::new(rect.position.x, rect.position.y, rect.end().x, rect.end().y);
+        material.set_shader_parameter("rect", &rect.to_variant());
+        material.set_shader_parameter("depth_range", &self.depth_range.to_variant());
+        material.set_shader_parameter("pixels_per_unit", &self.pixels_per_unit.to_variant());
+        if self.page.is_some() {
+            material.set_shader_parameter("color_origin", &self.color_origin.to_variant());
+            material.set_shader_parameter("data_origin", &self.data_origin.to_variant());
+            material.set_shader_parameter("sprite_size", &self.size.to_variant());
+        }
+    }
+
     /// Whether the images for picking were downloaded.
     pub fn has_images(&self) -> bool {
         self.color_image.is_some() && self.data_image.is_some()
@@ -556,6 +580,8 @@ pub struct SpriteCache {
     /// while something uses them.
     posed_meshes: HashMap<(ShadowKey, usize), Gd<ArrayMesh>>,
     sprite_shader: Gd<Shader>,
+    /// Materials of the sprites, see [`SpriteCache::new_sprite_material`].
+    sprite_materials: Vec<Gd<ShaderMaterial>>,
     /// Data pass materials by [`DataKind`].
     data_materials: Vec<Gd<ShaderMaterial>>,
     color_viewport: Gd<SubViewport>,
@@ -662,6 +688,7 @@ impl SpriteCache {
                 skin_sources: HashMap::new(),
                 posed_meshes: HashMap::new(),
                 sprite_shader: load::<Shader>(SPRITE_SHADER_PATH),
+                sprite_materials: Vec::new(),
                 data_materials,
                 color_viewport: create_viewport(Vector2i::new(ATLAS_WIDTH, ATLAS_STEP), World::Own(&environment)),
                 data_viewport: create_viewport(Vector2i::new(ATLAS_WIDTH, ATLAS_STEP), World::Own(&environment)),
@@ -838,11 +865,24 @@ impl SpriteCache {
     /// Change shader parameters of all sprites, also those already rendered.
     pub fn set_style(&mut self, style: Vec<(StringName, Variant)>) {
         self.style = style;
-        for entry in self.entries.values() {
-            if let Some(material) = entry.borrow().material.clone() {
-                self.apply_style(material);
-            }
+        for material in self.sprite_materials.clone() {
+            self.apply_style(material);
         }
+    }
+
+    /// New material of a sprite (its own, see `PixelSprite`), kept up to date
+    /// with the style until [`SpriteCache::drop_sprite_material`].
+    pub fn new_sprite_material(&mut self) -> Gd<ShaderMaterial> {
+        let mut material = ShaderMaterial::new_gd();
+        material.set_shader(&self.sprite_shader);
+        self.apply_style(material.clone());
+        self.sprite_materials.push(material.clone());
+        material
+    }
+
+    pub fn drop_sprite_material(&mut self, material: &Gd<ShaderMaterial>) {
+        let id = material.instance_id();
+        self.sprite_materials.retain(|m| m.instance_id() != id);
     }
 
     /// Change one style parameter of all sprites (and new ones).
@@ -851,10 +891,8 @@ impl SpriteCache {
             Some(entry) => entry.1 = value.clone(),
             None => self.style.push((param.clone(), value.clone())),
         }
-        for entry in self.entries.values() {
-            if let Some(mut material) = entry.borrow().material.clone() {
-                material.set_shader_parameter(&param, &value);
-            }
+        for material in &mut self.sprite_materials {
+            material.set_shader_parameter(&param, &value);
         }
     }
 
@@ -1157,6 +1195,9 @@ impl SpriteCache {
                 let offset = corner - Vector2::new(entry.rect.position.x, entry.rect.end().y);
                 Transform3D::new(job.pose.camera_basis.inverse(), Vector3::new(offset.x, offset.y, 0.))
             };
+            // the sprite's data materials (depth_range per sprite, freed
+            // with the pass's instances)
+            let mut job_data: [Option<Gd<ShaderMaterial>>; 3] = Default::default();
             for part in &job.pose.parts {
                 let mut color = create_instance(part, place(job.slot));
                 if let Some(material) = &part.material_override {
@@ -1170,10 +1211,14 @@ impl SpriteCache {
                 color_target.add_child(&color);
                 let mut data = create_instance(part, place(job.slot + data_offset));
                 for i in 0..part.mesh.get_surface_count() {
-                    let material = &self.data_materials[part.data_kind(i) as usize];
-                    data.set_surface_override_material(i, material);
+                    let kind = part.data_kind(i) as usize;
+                    let material = job_data[kind].get_or_insert_with(|| {
+                        let mut material = self.data_materials[kind].duplicate_resource();
+                        material.set_shader_parameter("depth_range", &entry.depth_range.to_variant());
+                        material
+                    });
+                    data.set_surface_override_material(i, &*material);
                 }
-                data.set_instance_shader_parameter("depth_range", &entry.depth_range.to_variant());
                 data_target.add_child(&data);
                 instances.push(color);
                 instances.push(data);
@@ -1324,12 +1369,8 @@ impl SpriteCache {
             entry.data_origin = moved.slot + self.data_offset;
             entry.page = Some(page.clone());
             entry.textures = vec![texture.clone(), texture.clone()];
-            if let Some(material) = &mut entry.material {
-                material.set_shader_parameter("color_texture", &texture.to_variant());
-                material.set_shader_parameter("data_texture", &texture.to_variant());
-                material.set_shader_parameter("color_origin", &moved.slot.to_variant());
-                material.set_shader_parameter("data_origin", &(moved.slot + self.data_offset).to_variant());
-            }
+            // sprites showing it copy the new place
+            entry.version += 1;
             self.stats.moved += 1;
         }
     }
@@ -1405,34 +1446,16 @@ impl SpriteCache {
         }
     }
 
-    /// Create the material of a copied sprite, it's shown from now on.
+    /// The sprite's images are there, it's shown from now on.
     fn finish_sprite(&mut self, job: &Job) {
         let mut entry = job.entry.borrow_mut();
-        let [color, data] = entry.textures.as_slice() else {
-            return;
-        };
-        let rect = entry.rect;
-        let mut material = ShaderMaterial::new_gd();
-        material.set_shader(&self.sprite_shader);
-        material.set_shader_parameter("color_texture", &color.to_variant());
-        material.set_shader_parameter("data_texture", &data.to_variant());
-        let rect = Vector4::new(rect.position.x, rect.position.y, rect.end().x, rect.end().y);
-        material.set_shader_parameter("rect", &rect.to_variant());
-        material.set_shader_parameter("depth_range", &entry.depth_range.to_variant());
-        material.set_shader_parameter("pixels_per_unit", &entry.pixels_per_unit.to_variant());
-        if entry.page.is_some() {
-            material.set_shader_parameter("color_origin", &entry.color_origin.to_variant());
-            material.set_shader_parameter("data_origin", &entry.data_origin.to_variant());
-            material.set_shader_parameter("sprite_size", &entry.size.to_variant());
+        if entry.textures.len() == 2 {
+            entry.is_ready = true;
         }
-        self.apply_style(material.clone());
-        entry.material = Some(material);
-        entry.is_ready = true;
     }
 
     /// Free the sprite's GPU textures, its images stay for picking.
     fn free_textures(&mut self, entry: &mut Entry) {
-        entry.material = None;
         for texture in entry.textures.drain(..) {
             if let Ok(mut texture) = texture.try_cast::<Texture2Drd>() {
                 texture.set_texture_rd_rid(Rid::Invalid);

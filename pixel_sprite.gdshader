@@ -113,7 +113,7 @@ uniform bool use_palette = false;
 
 group_uniforms highlight;
 // See PixelSprite.set_highlight
-instance uniform vec4 highlight_color : source_color = vec4(0.);
+uniform vec4 highlight_color : source_color = vec4(0.);
 uniform float highlight_fill : hint_range(0., 1.) = 0.25;
 uniform float highlight_rim : hint_range(0., 1.) = 0.75;
 uniform float highlight_pulse : hint_range(0., 1.) = 0.35;
@@ -124,8 +124,8 @@ group_uniforms sprite_outline;
 // Per sprite (PixelSprite.outline_*): a second outline around the body's
 // outline (e.g. a selected target), in sprite pixels, its alpha dithering it,
 // transparent = none. Not affected by the highlight, tint or color settings.
-instance uniform vec4 sprite_outline_color : source_color = vec4(0.);
-instance uniform int sprite_outline_width = 1;
+uniform vec4 sprite_outline_color : source_color = vec4(0.);
+uniform int sprite_outline_width = 1;
 
 group_uniforms tint;
 // Per sprite (PixelSprite.tint_*): color blended over the body as a gradient
@@ -133,9 +133,9 @@ group_uniforms tint;
 // points to (radians, screen space, 0 = right, PI / 2 = up) to none on the
 // opposite side; `tint_mode`: 0 multiply, 1 overlay, 2 screen, 3 soft light,
 // 4 color (the tint's hue and saturation, the body's luminosity)
-instance uniform vec4 tint_color : source_color = vec4(0.);
-instance uniform float tint_angle = 1.5707964;
-instance uniform int tint_mode = 0;
+uniform vec4 tint_color : source_color = vec4(0.);
+uniform float tint_angle = 1.5707964;
+uniform int tint_mode = 0;
 
 group_uniforms see_through;
 // See-through circle (PixelSpriteRenderer.see_through_*): pixels of sprites
@@ -144,7 +144,7 @@ group_uniforms see_through;
 // (see_through_center_height above the origin) fade out within
 // see_through_radius around the center on screen (world units at its depth)
 // down to see_through_opacity, dithered in sprite pixels
-instance uniform bool see_through = false;
+uniform bool see_through = false;
 uniform bool see_through_enabled = false;
 uniform vec3 see_through_origin;
 uniform float see_through_radius = 0.9;

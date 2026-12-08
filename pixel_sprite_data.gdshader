@@ -10,8 +10,12 @@ render_mode unshaded, cull_back, shadows_disabled, fog_disabled;
 // 0 = lit surface, 1 = unshaded surface, 2 = not drawn (transparent)
 uniform int kind = 0;
 
-// Biggest distance of the body from the body's origin along the view
-instance uniform float depth_range = 1.;
+// Biggest distance of the body from the body's origin along the view.
+// A material parameter (a material per sprite in a pass), not an instance
+// uniform: every instance using them takes 16 slots of a buffer the web
+// export's shaders read only 256 of (16 instances in the whole scene, the
+// others read zeros; natively 4096 slots).
+uniform float depth_range = 1.;
 
 
 vec3 srgb_to_linear(vec3 c) {
