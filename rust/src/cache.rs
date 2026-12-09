@@ -101,6 +101,9 @@ const PAGE_POOL: usize = 4;
 /// twice as high plus a gap. Pages are filled by several passes.
 const PAGE_WIDTH: i32 = 512;
 const PAGE_HEIGHT: i32 = 512;
+/// Pages one pass may fill (page mode): sprites beyond wait for the next
+/// frame's pass. Many sprites appear at once when a scene starts.
+const MAX_PAGES_PER_PASS: usize = 8;
 const _: () = assert!(
     MAX_SIZE <= PAGE_WIDTH && MAX_SIZE <= PAGE_HEIGHT,
     "every sprite must fit a page"
@@ -537,8 +540,10 @@ struct Move {
     color_origin: Vector2i,
     data_origin: Vector2i,
     size: Vector2i,
-    /// Top left pixel in the open page.
+    /// Top left pixel in the page it's copied into, and which of the
+    /// pass's pages that is.
     slot: Vector2i,
+    page: usize,
 }
 
 /// Sprite waiting for or being rendered in an atlas pass.
@@ -547,8 +552,10 @@ struct Job {
     pose: Pose,
     /// Size of the sprite in pixels.
     size: Vector2i,
-    /// Top left pixel of the sprite in the atlas.
+    /// Top left pixel of the sprite in the atlas, and which of the pass's
+    /// pages it's in (page mode).
     slot: Vector2i,
+    page: usize,
 }
 
 /// What the data pass draws for a surface.
@@ -605,9 +612,9 @@ pub struct SpriteCache {
     copy_material: Gd<CanvasItemMaterial>,
     /// Number of pages alive.
     live_pages: Rc<Cell<i64>>,
-    /// Page the pass being drawn renders into (page mode) and where its data
-    /// images are relative to the color ones.
-    page: Option<PageRef>,
+    /// Pages the pass being drawn renders into (page mode) and where their
+    /// data images are relative to the color ones.
+    pass_pages: Vec<PageRef>,
     data_offset: Vector2i,
     /// Size of the last pass's atlas or page.
     last_atlas: Vector2i,
@@ -720,7 +727,7 @@ impl SpriteCache {
                     material
                 },
                 live_pages: Rc::default(),
-                page: None,
+                pass_pages: Vec::new(),
                 page_pool: Rc::default(),
                 data_offset: Vector2i::ZERO,
                 last_atlas: Vector2i::ZERO,
@@ -845,6 +852,7 @@ impl SpriteCache {
                     pose,
                     size: Vector2i::ZERO,
                     slot: Vector2i::ZERO,
+                    page: 0,
                 });
                 self.schedule();
                 entry
@@ -951,7 +959,7 @@ impl SpriteCache {
         self.queue.clear();
         self.rendering.clear();
         self.open_page = None;
-        self.page = None;
+        self.pass_pages.clear();
         self.moves.clear();
         self.moving.clear();
         self.clear_instances();
@@ -1075,48 +1083,42 @@ impl SpriteCache {
             widest = widest.max(job.size.x);
         }
         jobs.sort_by_key(|job| std::cmp::Reverse(job.size.y));
-        // the GPU path's atlas starts empty each pass, pages go on from
-        // where the last pass ended
-        let mut shelves = if self.gpu_copy {
-            Shelves::new(ATLAS_WIDTH.max(widest), MAX_ATLAS_HEIGHT)
-        } else {
-            match &self.open_page {
-                // while any of the sprites fits (the others wait for the next pass)
-                Some(page)
-                    if jobs
-                        .iter()
-                        .map(|job| job.size)
-                        .chain(self.moves.iter().map(|m| m.size))
-                        .any(|size| {
-                            let mut probe = page.borrow().shelves;
-                            probe.place(size).is_some()
-                        }) =>
-                {
-                    page.borrow().shelves
-                }
-                _ => {
-                    // full (or none yet): a new page
-                    let page = self.new_page();
-                    let shelves = page.borrow().shelves;
-                    self.open_page = Some(page);
-                    shelves
-                }
+        // what this pass draws into: one atlas (GPU path, starts empty each
+        // pass), or pages going on from where the last pass ended, more
+        // pages while sprites are left (up to MAX_PAGES_PER_PASS)
+        let mut targets: Vec<(Option<PageRef>, Shelves)> = Vec::new();
+        if self.gpu_copy {
+            targets.push((None, Shelves::new(ATLAS_WIDTH.max(widest), MAX_ATLAS_HEIGHT)));
+        } else if let Some(page) = &self.open_page {
+            let shelves = page.borrow().shelves;
+            let fits = jobs
+                .iter()
+                .map(|job| job.size)
+                .chain(self.moves.iter().map(|m| m.size))
+                .any(|size| shelves.clone().place(size).is_some());
+            // full: a new page
+            if fits {
+                targets.push((Some(page.clone()), shelves));
             }
-        };
+        }
         let mut depth: f32 = 0.;
         for mut job in jobs {
-            let Some(slot) = shelves.place(job.size) else {
+            let Some((page, slot)) = self.place_in_pass(&mut targets, job.size, true) else {
                 self.queue.push(job);
                 continue;
             };
+            job.page = page;
             job.slot = slot;
             depth = depth.max(job.entry.borrow().depth_range);
             self.rendering.push(job);
         }
         if !self.gpu_copy {
             for mut moved in std::mem::take(&mut self.moves) {
-                match shelves.place(moved.size) {
-                    Some(slot) => {
+                // into the pass's pages, a new one only for moves alone
+                let more = targets.is_empty();
+                match self.place_in_pass(&mut targets, moved.size, more) {
+                    Some((page, slot)) => {
+                        moved.page = page;
                         moved.slot = slot;
                         self.moving.push(moved);
                     }
@@ -1127,73 +1129,79 @@ impl SpriteCache {
         if self.rendering.is_empty() && self.moving.is_empty() {
             return;
         }
-        // where the color and data images go: two atlas viewports or one page
-        // with the data below the colors
-        let (size, data_offset, mut color_target, mut data_target) = if self.gpu_copy {
-            let used = shelves.used();
+        // where the color and data images go: two atlas viewports or pages
+        // with the data below the colors; pages share a world, so each is
+        // drawn `span` further along x
+        let mut viewports: Vec<(Gd<SubViewport>, Gd<SubViewport>)> = Vec::new();
+        let (size, data_offset) = if self.gpu_copy {
+            let used = targets[0].1.used();
             let needed = Vector2::new(used.x as f32, used.y as f32);
             let size = ((needed / ATLAS_STEP as f32).ceil() * ATLAS_STEP as f32)
                 .to_vector2i()
                 .coord_max(self.color_viewport.get_size());
-            (
-                size,
-                Vector2i::ZERO,
-                self.color_viewport.clone(),
-                self.data_viewport.clone(),
-            )
+            viewports.push((self.color_viewport.clone(), self.data_viewport.clone()));
+            (size, Vector2i::ZERO)
         } else {
-            let page = self.open_page.clone().expect("open page");
-            let viewport = {
-                let mut page = page.borrow_mut();
-                page.shelves = shelves;
-                page.image = None;
-                let mut viewport = page.viewport.clone();
-                let world = if page.fresh {
-                    &self.page_clear_world
-                } else {
-                    &self.page_world
+            self.pass_pages.clear();
+            for (page, shelves) in targets {
+                let page = page.expect("page");
+                let viewport = {
+                    let mut page = page.borrow_mut();
+                    page.shelves = shelves;
+                    page.image = None;
+                    let mut viewport = page.viewport.clone();
+                    let world = if page.fresh {
+                        &self.page_clear_world
+                    } else {
+                        &self.page_world
+                    };
+                    if viewport.get_world_3d().as_ref() != Some(world) {
+                        viewport.set_world_3d(world);
+                    }
+                    page.fresh = false;
+                    viewport
                 };
-                if viewport.get_world_3d().as_ref() != Some(world) {
-                    viewport.set_world_3d(world);
-                }
-                page.fresh = false;
-                viewport
-            };
-            self.page = Some(page);
-            let size = viewport.get_size();
-            (
-                size,
-                Vector2i::new(0, PAGE_HEIGHT + ATLAS_GAP),
-                viewport.clone(),
-                viewport,
-            )
-        };
-        let targets = if self.gpu_copy {
-            vec![color_target.clone(), data_target.clone()]
-        } else {
-            vec![color_target.clone()]
+                self.pass_pages.push(page);
+                viewports.push((viewport.clone(), viewport));
+            }
+            let size = viewports[0].0.get_size();
+            (size, Vector2i::new(0, PAGE_HEIGHT + ATLAS_GAP))
         };
         self.last_atlas = size;
-        for mut viewport in targets {
-            if viewport.get_size() != size {
-                viewport.set_size(size);
+        let span = (size.x as f32 / ppu + 1.) * 2.;
+        for (i, (color, data)) in viewports.iter().enumerate() {
+            let targets = if self.gpu_copy {
+                vec![color.clone(), data.clone()]
+            } else {
+                vec![color.clone()]
+            };
+            for mut viewport in targets {
+                if viewport.get_size() != size {
+                    viewport.set_size(size);
+                }
+                if let Some(mut camera) = viewport.get_camera_3d() {
+                    camera.set_size(size.y as f32 / ppu);
+                    camera.set_position(Vector3::new(i as f32 * span, 0., depth + 1.));
+                    camera.set_far((depth + 1.) * 2.);
+                }
+                viewport.set_update_mode(UpdateMode::ONCE);
             }
-            if let Some(mut camera) = viewport.get_camera_3d() {
-                camera.set_size(size.y as f32 / ppu);
-                camera.set_position(Vector3::new(0., 0., depth + 1.));
-                camera.set_far((depth + 1.) * 2.);
-            }
-            viewport.set_update_mode(UpdateMode::ONCE);
         }
         let mut instances = Vec::new();
         for job in &self.rendering {
+            let (color_target, data_target) = &viewports[job.page];
+            let (mut color_target, mut data_target) = (color_target.clone(), data_target.clone());
+            let shift = Vector3::new(job.page as f32 * span, 0., 0.);
             // the sprite's rect onto its slot, the body turned as seen by the
             // pose's camera
             let entry = job.entry.borrow();
             let place = |slot: Vector2i| {
                 let corner = Vector2::new(slot.x as f32 - size.x as f32 / 2., size.y as f32 / 2. - slot.y as f32) / ppu;
                 let offset = corner - Vector2::new(entry.rect.position.x, entry.rect.end().y);
-                Transform3D::new(job.pose.camera_basis.inverse(), Vector3::new(offset.x, offset.y, 0.))
+                Transform3D::new(
+                    job.pose.camera_basis.inverse(),
+                    shift + Vector3::new(offset.x, offset.y, 0.),
+                )
             };
             // the sprite's data materials (depth_range per sprite, freed
             // with the pass's instances)
@@ -1227,6 +1235,7 @@ impl SpriteCache {
         self.instances = instances;
         self.data_offset = data_offset;
         for moved in &self.moving {
+            let mut color_target = viewports[moved.page].0.clone();
             for (from, to) in [
                 (moved.color_origin, moved.slot),
                 (moved.data_origin, moved.slot + data_offset),
@@ -1243,6 +1252,31 @@ impl SpriteCache {
                 self.copies.push(copy);
             }
         }
+    }
+
+    /// First fit of a sprite of `size` into the pass's targets: index and
+    /// slot. With `more` (page mode) a new page is opened when it fits
+    /// nowhere and the pass has room for one.
+    fn place_in_pass(
+        &mut self,
+        targets: &mut Vec<(Option<PageRef>, Shelves)>,
+        size: Vector2i,
+        more: bool,
+    ) -> Option<(usize, Vector2i)> {
+        for (i, (_, shelves)) in targets.iter_mut().enumerate() {
+            if let Some(slot) = shelves.place(size) {
+                return Some((i, slot));
+            }
+        }
+        if self.gpu_copy || !more || targets.len() >= MAX_PAGES_PER_PASS {
+            return None;
+        }
+        let page = self.new_page();
+        let mut shelves = page.borrow().shelves;
+        self.open_page = Some(page.clone());
+        let slot = shelves.place(size)?;
+        targets.push((Some(page), shelves));
+        Some((targets.len() - 1, slot))
     }
 
     fn on_frame_post_draw(&mut self) {
@@ -1352,14 +1386,14 @@ impl SpriteCache {
     /// materials (shown by sprites already) are pointed at it.
     fn finish_moves(&mut self) {
         let moved = std::mem::take(&mut self.moving);
-        let Some(page) = self.page.clone() else {
-            return;
-        };
-        let Some(texture) = page.borrow().viewport.get_texture() else {
-            return;
-        };
-        let texture: Gd<Texture2D> = texture.upcast();
         for moved in moved {
+            let Some(page) = self.pass_pages.get(moved.page).cloned() else {
+                continue;
+            };
+            let Some(texture) = page.borrow().viewport.get_texture() else {
+                continue;
+            };
+            let texture: Gd<Texture2D> = texture.upcast();
             let mut entry = moved.entry.borrow_mut();
             entry.moving = false;
             if entry.page.is_none() {
@@ -1419,6 +1453,7 @@ impl SpriteCache {
                     data_origin: entry.data_origin,
                     size: entry.size,
                     slot: Vector2i::ZERO,
+                    page: 0,
                 });
             }
         }
@@ -1429,14 +1464,15 @@ impl SpriteCache {
 
     /// Let the sprites of a pass use the page they were rendered into.
     fn use_page(&mut self, jobs: &[Job]) {
-        let Some(page) = self.page.take() else {
-            return;
-        };
-        let Some(texture) = page.borrow().viewport.get_texture() else {
-            return;
-        };
-        let texture: Gd<Texture2D> = texture.upcast();
+        let pages = std::mem::take(&mut self.pass_pages);
         for job in jobs {
+            let Some(page) = pages.get(job.page) else {
+                continue;
+            };
+            let Some(texture) = page.borrow().viewport.get_texture() else {
+                continue;
+            };
+            let texture: Gd<Texture2D> = texture.upcast();
             let mut entry = job.entry.borrow_mut();
             entry.size = job.size;
             entry.color_origin = job.slot;

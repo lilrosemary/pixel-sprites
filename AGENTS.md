@@ -83,7 +83,10 @@ while running (`on_set` marks them, applied in the next `process`).
   sprites render into fixed-size atlas pages (`PAGE_WIDTH` x `PAGE_HEIGHT`
   colors above as many data pixels, one SubViewport each) the sprites read
   their region of (shader uniforms `color_origin`, `data_origin`,
-  `sprite_size`). Passes fill the open page (`Shelves`) after what's in it:
+  `sprite_size`). Passes fill the open page (`Shelves`) after what's in it,
+  then new pages, up to `MAX_PAGES_PER_PASS` in one frame (a scene's start
+  renders all its sprites; one page per frame took dozens of frames); the
+  pages share their world, so each is drawn at its own x offset:
   pages render in a world with `BgMode::KEEP` (the viewport's clear modes
   don't clear then), a page's first pass in one with the clearing
   environment (also clears pooled viewports). A full page is closed, kept
