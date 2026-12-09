@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use godot::classes::image::Format;
 use godot::classes::notify::NodeNotification;
 use godot::classes::{
-    Curve, INode, Image, ImageTexture, Input, InputEvent, InputEventMouse, InputEventMouseMotion, Node3D, Texture2D,
-    Time,
+    Curve, Engine, INode, Image, ImageTexture, Input, InputEvent, InputEventMouse, InputEventMouseMotion, Node3D,
+    Texture2D, Time,
 };
 use godot::prelude::*;
 
@@ -86,6 +86,19 @@ pub struct PixelSpriteRenderer {
     /// once per page.
     #[export]
     atlas_pages: bool,
+
+    /// Milliseconds of setup per frame after which a render pass opens no
+    /// further atlas page (page mode, see [member atlas_pages]): sprites
+    /// beyond it wait for the next frame. Bodies in view are rendered first.
+    /// 0: no limit. Only the setup on the CPU is measured; drawing the pages
+    /// costs about as much again on the GPU.
+    #[export(range = (0., 100., 0.5, or_greater))]
+    #[init(val = 8.)]
+    pass_budget_ms: f64,
+
+    /// Process frame of [method Node._ready], see [method get_pending_in_view].
+    ready_frame: u64,
+    started: bool,
 
     /// Resolution of sprites: pixels per world unit.
     #[export_group(name = "Rendering")]
@@ -399,6 +412,20 @@ impl PixelSpriteRenderer {
             .map_or_else(VarDictionary::new, |cache| cache.borrow().stats())
     }
 
+    /// Number of sprites of bodies in view (when they were requested) not
+    /// rendered yet; -1 until the renderer has updated the sprites it found
+    /// at its start. 0 once a scene's first view can show (e.g. to lift a
+    /// loading screen).
+    #[func]
+    pub fn get_pending_in_view(&self) -> i32 {
+        if !self.started {
+            return -1;
+        }
+        self.cache
+            .as_ref()
+            .map_or(0, |cache| cache.borrow().pending_in_view() as i32)
+    }
+
     /// Whether the node is drawn by the renderer when it's under its parent.
     #[func]
     pub fn is_target(&self, node: Gd<Node>) -> bool {
@@ -458,6 +485,9 @@ impl INode for PixelSpriteRenderer {
     }
 
     fn ready(&mut self) {
+        // sprites are attached at the end of this frame, updated in the next
+        self.ready_frame = Engine::singleton().get_process_frames();
+        self.started = false;
         let cache = SpriteCache::create(self.settings());
         let viewports = cache.borrow().nodes();
         self.cache = Some(cache);
@@ -596,7 +626,13 @@ impl PixelSpriteRenderer {
         let hovered = self.find_hovered();
         let previous = std::mem::replace(&mut self.hovered, hovered.clone());
         if let Some(cache) = self.cache.clone() {
-            cache.borrow_mut().process(delta);
+            let mut cache = cache.borrow_mut();
+            cache.set_view(frustum.clone());
+            cache.process(delta);
+        }
+        // the sprites found at the start get updated in this frame's loop
+        if Engine::singleton().get_process_frames() > self.ready_frame {
+            self.started = true;
         }
         // sprites may call back into the tree (and the renderer) from here
         let _base = self.base_mut();
@@ -622,6 +658,7 @@ impl PixelSpriteRenderer {
             outline_in_screen_pixels: self.outline_in_screen_pixels,
             snap_to_pixels: self.snap_to_pixels,
             keep_time: self.keep_time,
+            pass_budget_usec: (self.pass_budget_ms.max(0.) * 1000.) as u64,
             atlas_pages: self.atlas_pages,
             excluded_classes: self.excluded_classes.as_slice().iter().map(StringName::from).collect(),
         }

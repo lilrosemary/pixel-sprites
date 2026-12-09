@@ -73,7 +73,7 @@ the editor's help for each):
 
 | Group | Properties |
 |---|---|
-| (targets) | `target_class`, `target_group`, `excluded_classes`, `hover`, `atlas_pages` |
+| (targets) | `target_class`, `target_group`, `excluded_classes`, `hover`, `atlas_pages`, `pass_budget_ms` |
 | (updates) | `update_interval` (seconds between re-renders of rotated or animated bodies), `update_stagger`, `keep_time` |
 | Rendering | `pixels_per_unit`, `view_angles` (0 = exact camera, 8 = like 8-directional sprite sheets), `snap_to_pixels`, `alpha_dither`, `depth_bias` |
 | Outline | `outline_color`, `outline_width`, `outline_in_screen_pixels`, `outline_corners`, `outline_tint`, `outline_tint_shade` |
@@ -184,7 +184,16 @@ and data (view space normal, depth from the origin,
   poses. Freed pages' viewports are pooled. A page is read back only for
   picking (`intersect_ray`, hover), when a ray first comes near one of its
   sprites. `atlas_pages = true` uses pages with the other renderers too
-  (same image).
+  (same image). A pass fills as many pages as its setup allows within
+  `pass_budget_ms` (at least one; the rest waits for the next frame), and
+  sprites of bodies in view when they were requested go first: a scene's
+  start renders every sprite once. `get_pending_in_view()` counts those
+  not rendered yet (-1 before the renderer's first update), e.g. to keep
+  a loading screen up until the first view can show.
+
+Every rotation of a body relative to the camera is a sprite of its own
+(with `view_angles = 0`): turn many copies of a prop (trees) only a few
+ways.
 
 `pixel_sprite.gdshader` draws the quad:
 it writes the body's depth and light position, adds the outline, darkens

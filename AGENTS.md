@@ -84,9 +84,14 @@ while running (`on_set` marks them, applied in the next `process`).
   colors above as many data pixels, one SubViewport each) the sprites read
   their region of (shader uniforms `color_origin`, `data_origin`,
   `sprite_size`). Passes fill the open page (`Shelves`) after what's in it,
-  then new pages, up to `MAX_PAGES_PER_PASS` in one frame (a scene's start
-  renders all its sprites; one page per frame took dozens of frames); the
-  pages share their world, so each is drawn at its own x offset:
+  then new pages, up to `MAX_PAGES_PER_PASS` in one frame and only while
+  the pass's setup stays within `pass_budget_ms` (instances are created
+  page by page, later pages go back to the pool, their jobs and moves to
+  the queue). Jobs of bodies in the camera's frustum when requested
+  (`Job::urgent`, the renderer gives the cache the frustum each frame) go
+  first; `get_pending_in_view()` counts them. A scene's start renders all
+  its sprites. The pages share their world, so each is drawn at its own x
+  offset:
   pages render in a world with `BgMode::KEEP` (the viewport's clear modes
   don't clear then), a page's first pass in one with the clearing
   environment (also clears pooled viewports). A full page is closed, kept

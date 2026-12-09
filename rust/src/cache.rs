@@ -101,9 +101,10 @@ const PAGE_POOL: usize = 4;
 /// twice as high plus a gap. Pages are filled by several passes.
 const PAGE_WIDTH: i32 = 512;
 const PAGE_HEIGHT: i32 = 512;
-/// Pages one pass may fill (page mode): sprites beyond wait for the next
-/// frame's pass. Many sprites appear at once when a scene starts.
-const MAX_PAGES_PER_PASS: usize = 8;
+/// Pages one pass may fill at most (page mode; fewer once its setup took
+/// `Settings::pass_budget_usec`): sprites beyond wait for the next frame's
+/// pass. Many sprites appear at once when a scene starts.
+const MAX_PAGES_PER_PASS: usize = 32;
 const _: () = assert!(
     MAX_SIZE <= PAGE_WIDTH && MAX_SIZE <= PAGE_HEIGHT,
     "every sprite must fit a page"
@@ -135,6 +136,9 @@ pub struct Settings {
     pub excluded_classes: Vec<StringName>,
     /// Render into atlas pages even when sprites could be copied on the GPU.
     pub atlas_pages: bool,
+    /// Microseconds of setup after which a pass opens no further page (page
+    /// mode; 0: up to MAX_PAGES_PER_PASS).
+    pub pass_budget_usec: u64,
 }
 
 /// Identifies poses with the same meshes in the same place, whatever the
@@ -556,6 +560,8 @@ struct Job {
     /// pages it's in (page mode).
     slot: Vector2i,
     page: usize,
+    /// Requested by a body in view: rendered before the others.
+    urgent: bool,
 }
 
 /// What the data pass draws for a surface.
@@ -622,6 +628,8 @@ pub struct SpriteCache {
     instances: Vec<Gd<MeshInstance3D>>,
     /// Sprites waiting for the next atlas pass.
     queue: Vec<Job>,
+    /// Frustum planes of the scene's camera (empty: everything is in view).
+    view: Vec<Plane>,
     /// Sprites of the atlas pass being drawn this frame.
     rendering: Vec<Job>,
     /// Whether the next atlas pass is already scheduled.
@@ -733,6 +741,7 @@ impl SpriteCache {
                 last_atlas: Vector2i::ZERO,
                 instances: Vec::new(),
                 queue: Vec::new(),
+                view: Vec::new(),
                 rendering: Vec::new(),
                 scheduled: false,
                 until_cleanup: 0.,
@@ -837,9 +846,17 @@ impl SpriteCache {
 
     /// Sprite of given pose, rendered first if it isn't cached. Kept until
     /// released as many times.
-    pub fn retain(&mut self, mut pose: Pose) -> EntryRef {
+    /// The sprite of `pose` for a body at `origin` (world): queued for
+    /// rendering if it's new, before others when the body is in view.
+    pub fn retain(&mut self, mut pose: Pose, origin: Vector3) -> EntryRef {
+        let urgent = self.in_view(origin, pose_radius(&pose));
         let entry = match self.entries.get(&pose.key) {
-            Some(entry) => entry.clone(),
+            Some(entry) => {
+                if urgent && let Some(job) = self.queue.iter_mut().find(|job| Rc::ptr_eq(&job.entry, entry)) {
+                    job.urgent = true;
+                }
+                entry.clone()
+            }
             None => {
                 self.pose_skins(&mut pose);
                 let entry = Rc::new(RefCell::new(Entry {
@@ -853,6 +870,7 @@ impl SpriteCache {
                     size: Vector2i::ZERO,
                     slot: Vector2i::ZERO,
                     page: 0,
+                    urgent,
                 });
                 self.schedule();
                 entry
@@ -860,6 +878,24 @@ impl SpriteCache {
         };
         entry.borrow_mut().users += 1;
         entry
+    }
+
+    /// Frustum planes of the scene's camera, for [`SpriteCache::retain`].
+    pub fn set_view(&mut self, planes: Vec<Plane>) {
+        self.view = planes;
+    }
+
+    /// Sprites requested by bodies in view that aren't rendered yet.
+    pub fn pending_in_view(&self) -> usize {
+        self.queue
+            .iter()
+            .chain(&self.rendering)
+            .filter(|job| job.urgent)
+            .count()
+    }
+
+    fn in_view(&self, origin: Vector3, radius: f32) -> bool {
+        self.view.iter().all(|plane| plane.distance_to(origin) <= radius)
     }
 
     pub fn release(&mut self, entry: &EntryRef) {
@@ -1065,6 +1101,7 @@ impl SpriteCache {
 
     fn render_queue_timed(&mut self) {
         self.scheduled = false;
+        let start = usec();
         if !self.rendering.is_empty() || !self.moving.is_empty() || !self.pages.is_inside_tree() {
             // scheduled again once the atlas being drawn is read
             return;
@@ -1082,7 +1119,8 @@ impl SpriteCache {
             measure(job, ppu);
             widest = widest.max(job.size.x);
         }
-        jobs.sort_by_key(|job| std::cmp::Reverse(job.size.y));
+        // bodies in view first, then tall to short (packs best)
+        jobs.sort_by_key(|job| (std::cmp::Reverse(job.urgent), std::cmp::Reverse(job.size.y)));
         // what this pass draws into: one atlas (GPU path, starts empty each
         // pass), or pages going on from where the last pass ended, more
         // pages while sprites are left (up to MAX_PAGES_PER_PASS)
@@ -1133,6 +1171,7 @@ impl SpriteCache {
         // with the data below the colors; pages share a world, so each is
         // drawn `span` further along x
         let mut viewports: Vec<(Gd<SubViewport>, Gd<SubViewport>)> = Vec::new();
+        let mut pages: Vec<(PageRef, Shelves)> = Vec::new();
         let (size, data_offset) = if self.gpu_copy {
             let used = targets[0].1.used();
             let needed = Vector2::new(used.x as f32, used.y as f32);
@@ -1142,33 +1181,72 @@ impl SpriteCache {
             viewports.push((self.color_viewport.clone(), self.data_viewport.clone()));
             (size, Vector2i::ZERO)
         } else {
-            self.pass_pages.clear();
             for (page, shelves) in targets {
                 let page = page.expect("page");
-                let viewport = {
+                let viewport = page.borrow().viewport.clone();
+                viewports.push((viewport.clone(), viewport));
+                pages.push((page, shelves));
+            }
+            (
+                Vector2i::new(PAGE_WIDTH, PAGE_HEIGHT * 2 + ATLAS_GAP),
+                Vector2i::new(0, PAGE_HEIGHT + ATLAS_GAP),
+            )
+        };
+        self.last_atlas = size;
+        let span = (size.x as f32 / ppu + 1.) * 2.;
+        // instances page by page; once the budget is spent the later pages
+        // wait for the next pass (the first always renders)
+        let mut rendering = std::mem::take(&mut self.rendering);
+        rendering.sort_by_key(|job| job.page);
+        let mut instances = Vec::new();
+        let mut kept = viewports.len();
+        let mut jobs = rendering.into_iter().peekable();
+        for (page, (color_target, data_target)) in viewports.iter().enumerate() {
+            if page > 0 && self.settings.pass_budget_usec > 0 && usec() - start > self.settings.pass_budget_usec {
+                kept = page;
+                break;
+            }
+            while let Some(job) = jobs.next_if(|job| job.page == page) {
+                self.add_instances(&job, color_target, data_target, size, data_offset, span, &mut instances);
+                self.rendering.push(job);
+            }
+        }
+        for mut job in jobs {
+            job.page = 0;
+            self.queue.push(job);
+        }
+        for mut moved in std::mem::take(&mut self.moving) {
+            if moved.page < kept {
+                self.moving.push(moved);
+            } else {
+                moved.page = 0;
+                self.moves.push(moved);
+            }
+        }
+        viewports.truncate(kept);
+        if !self.gpu_copy {
+            // pages left out go back to the pool; the last kept one stays open
+            pages.truncate(kept);
+            self.pass_pages.clear();
+            for (page, shelves) in pages {
+                {
                     let mut page = page.borrow_mut();
                     page.shelves = shelves;
                     page.image = None;
-                    let mut viewport = page.viewport.clone();
                     let world = if page.fresh {
                         &self.page_clear_world
                     } else {
                         &self.page_world
                     };
-                    if viewport.get_world_3d().as_ref() != Some(world) {
-                        viewport.set_world_3d(world);
+                    if page.viewport.get_world_3d().as_ref() != Some(world) {
+                        page.viewport.set_world_3d(world);
                     }
                     page.fresh = false;
-                    viewport
-                };
+                }
                 self.pass_pages.push(page);
-                viewports.push((viewport.clone(), viewport));
             }
-            let size = viewports[0].0.get_size();
-            (size, Vector2i::new(0, PAGE_HEIGHT + ATLAS_GAP))
-        };
-        self.last_atlas = size;
-        let span = (size.x as f32 / ppu + 1.) * 2.;
+            self.open_page = self.pass_pages.last().cloned();
+        }
         for (i, (color, data)) in viewports.iter().enumerate() {
             let targets = if self.gpu_copy {
                 vec![color.clone(), data.clone()]
@@ -1185,51 +1263,6 @@ impl SpriteCache {
                     camera.set_far((depth + 1.) * 2.);
                 }
                 viewport.set_update_mode(UpdateMode::ONCE);
-            }
-        }
-        let mut instances = Vec::new();
-        for job in &self.rendering {
-            let (color_target, data_target) = &viewports[job.page];
-            let (mut color_target, mut data_target) = (color_target.clone(), data_target.clone());
-            let shift = Vector3::new(job.page as f32 * span, 0., 0.);
-            // the sprite's rect onto its slot, the body turned as seen by the
-            // pose's camera
-            let entry = job.entry.borrow();
-            let place = |slot: Vector2i| {
-                let corner = Vector2::new(slot.x as f32 - size.x as f32 / 2., size.y as f32 / 2. - slot.y as f32) / ppu;
-                let offset = corner - Vector2::new(entry.rect.position.x, entry.rect.end().y);
-                Transform3D::new(
-                    job.pose.camera_basis.inverse(),
-                    shift + Vector3::new(offset.x, offset.y, 0.),
-                )
-            };
-            // the sprite's data materials (depth_range per sprite, freed
-            // with the pass's instances)
-            let mut job_data: [Option<Gd<ShaderMaterial>>; 3] = Default::default();
-            for part in &job.pose.parts {
-                let mut color = create_instance(part, place(job.slot));
-                if let Some(material) = &part.material_override {
-                    color.set_material_override(material);
-                }
-                for (i, material) in part.surface_materials.iter().enumerate() {
-                    if let Some(material) = material {
-                        color.set_surface_override_material(i as i32, material);
-                    }
-                }
-                color_target.add_child(&color);
-                let mut data = create_instance(part, place(job.slot + data_offset));
-                for i in 0..part.mesh.get_surface_count() {
-                    let kind = part.data_kind(i) as usize;
-                    let material = job_data[kind].get_or_insert_with(|| {
-                        let mut material = self.data_materials[kind].duplicate_resource();
-                        material.set_shader_parameter("depth_range", &entry.depth_range.to_variant());
-                        material
-                    });
-                    data.set_surface_override_material(i, &*material);
-                }
-                data_target.add_child(&data);
-                instances.push(color);
-                instances.push(data);
             }
         }
         self.instances = instances;
@@ -1251,6 +1284,63 @@ impl SpriteCache {
                 color_target.add_child(&copy);
                 self.copies.push(copy);
             }
+        }
+    }
+
+    /// Instances drawing a job's body into its slot of a pass's target
+    /// (colors and data), the page `span` along x by its index.
+    #[allow(clippy::too_many_arguments)]
+    fn add_instances(
+        &self,
+        job: &Job,
+        color_target: &Gd<SubViewport>,
+        data_target: &Gd<SubViewport>,
+        size: Vector2i,
+        data_offset: Vector2i,
+        span: f32,
+        instances: &mut Vec<Gd<MeshInstance3D>>,
+    ) {
+        let ppu = self.settings.pixels_per_unit;
+        let (mut color_target, mut data_target) = (color_target.clone(), data_target.clone());
+        let shift = Vector3::new(job.page as f32 * span, 0., 0.);
+        // the sprite's rect onto its slot, the body turned as seen by the
+        // pose's camera
+        let entry = job.entry.borrow();
+        let place = |slot: Vector2i| {
+            let corner = Vector2::new(slot.x as f32 - size.x as f32 / 2., size.y as f32 / 2. - slot.y as f32) / ppu;
+            let offset = corner - Vector2::new(entry.rect.position.x, entry.rect.end().y);
+            Transform3D::new(
+                job.pose.camera_basis.inverse(),
+                shift + Vector3::new(offset.x, offset.y, 0.),
+            )
+        };
+        // the sprite's data materials (depth_range per sprite, freed
+        // with the pass's instances)
+        let mut job_data: [Option<Gd<ShaderMaterial>>; 3] = Default::default();
+        for part in &job.pose.parts {
+            let mut color = create_instance(part, place(job.slot));
+            if let Some(material) = &part.material_override {
+                color.set_material_override(material);
+            }
+            for (i, material) in part.surface_materials.iter().enumerate() {
+                if let Some(material) = material {
+                    color.set_surface_override_material(i as i32, material);
+                }
+            }
+            color_target.add_child(&color);
+            let mut data = create_instance(part, place(job.slot + data_offset));
+            for i in 0..part.mesh.get_surface_count() {
+                let kind = part.data_kind(i) as usize;
+                let material = job_data[kind].get_or_insert_with(|| {
+                    let mut material = self.data_materials[kind].duplicate_resource();
+                    material.set_shader_parameter("depth_range", &entry.depth_range.to_variant());
+                    material
+                });
+                data.set_surface_override_material(i, &*material);
+            }
+            data_target.add_child(&data);
+            instances.push(color);
+            instances.push(data);
         }
     }
 
@@ -1530,6 +1620,18 @@ impl SpriteCache {
             }
         }
     }
+}
+
+/// Radius of a sphere around the body's origin containing its meshes.
+fn pose_radius(pose: &Pose) -> f32 {
+    let mut radius: f32 = 0.;
+    for part in &pose.parts {
+        let aabb = part.transform * part.mesh.get_aabb();
+        for corner in aabb.corners() {
+            radius = radius.max(corner.length());
+        }
+    }
+    radius
 }
 
 /// Compute the job's sprite size and its entry's rect and depth range.

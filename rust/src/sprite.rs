@@ -211,7 +211,7 @@ impl PixelSprite {
         if let Some(pending) = self.pending.take() {
             cache.release(&pending);
         }
-        let pending = cache.retain(pose);
+        let pending = cache.retain(pose, target.get_global_position());
         drop(cache);
         if self
             .shown
