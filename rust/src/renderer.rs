@@ -630,12 +630,16 @@ impl PixelSpriteRenderer {
             cache.set_view(frustum.clone());
             cache.process(delta);
         }
+        let all: Vec<Gd<PixelSprite>> = self.sprites.values().cloned().collect();
         // the sprites found at the start get updated in this frame's loop
         if Engine::singleton().get_process_frames() > self.ready_frame {
             self.started = true;
         }
         // sprites may call back into the tree (and the renderer) from here
         let _base = self.base_mut();
+        for mut sprite in all {
+            sprite.bind_mut().refresh();
+        }
         for mut sprite in due {
             sprite.bind_mut().update_sprite();
         }

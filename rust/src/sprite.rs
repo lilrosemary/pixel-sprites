@@ -50,9 +50,6 @@ pub struct PixelSprite {
     /// whole scene; the others read zeros.
     material: Option<Gd<ShaderMaterial>>,
 
-    /// [`Entry::version`] of the shown entry copied to the material.
-    shown_version: u32,
-
     /// Casts the shadow of the shown sprite's pose.
     shadow: Option<Gd<MeshInstance3D>>,
 
@@ -371,20 +368,23 @@ impl INode3D for PixelSprite {
         self.needs_update = true;
         self.target = None;
     }
+}
 
-    fn process(&mut self, _delta: f64) {
+impl PixelSprite {
+    /// Show what was rendered meanwhile, follow the target's rotation: every
+    /// frame by the renderer (not by the node's own `process`: the sprite
+    /// of a paused or disabled body is kept up to date too).
+    pub fn refresh(&mut self) {
         self.show_pending_if_ready();
-        self.sync_shown();
-        let Some(target) = &self.target else {
+        self.follow_moved();
+        let Some(target) = self.target.as_ref().filter(|target| target.is_instance_valid()) else {
             return;
         };
         if self.needs_update || !target.get_global_basis().approx_eq(&self.pose_basis) {
             self.update_sprite();
         }
     }
-}
 
-impl PixelSprite {
     /// See [`PixelSprite::is_in_view`].
     pub fn in_frustum(&self, frustum: &[Plane]) -> bool {
         let Some(shown) = &self.shown else {
@@ -449,18 +449,21 @@ impl PixelSprite {
         self.material.clone()
     }
 
-    /// Copy the shown entry's parameters again if it changed (moved).
-    fn sync_shown(&mut self) {
-        let Some(shown) = &self.shown else {
-            return;
-        };
-        let entry = shown.borrow();
-        if entry.version == self.shown_version {
-            return;
-        }
-        self.shown_version = entry.version;
-        if let Some(material) = &mut self.material {
-            entry.apply_to(material);
+    /// Switch to the copy of the shown entry if it was moved.
+    fn follow_moved(&mut self) {
+        while let Some(shown) = self.shown.clone() {
+            let Some(new) = shown.borrow().moved_to.clone() else {
+                return;
+            };
+            if let Some(cache) = &self.cache {
+                let mut cache = cache.borrow_mut();
+                cache.retain_entry(&new);
+                cache.release(&shown);
+            }
+            if let Some(material) = &mut self.material {
+                new.borrow().apply_to(material);
+            }
+            self.shown = Some(new);
         }
     }
 
@@ -493,7 +496,6 @@ impl PixelSprite {
         let material = self.ensure_material();
         {
             let entry = pending.borrow();
-            self.shown_version = entry.version;
             if let Some(quad) = &mut self.quad {
                 match material {
                     Some(mut material) => {

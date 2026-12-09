@@ -98,7 +98,13 @@ while running (`on_set` marks them, applied in the next `process`).
   while a sprite uses it; every cleanup the live sprites of closed pages
   under `MOVE_BELOW` full are moved: copied by `Sprite2D`s in the open
   page's canvas (premultiplied blend over the empty area = exact texels),
-  their materials re-pointed in place when the pass is drawn. A page is
+  as new entries replacing the old in the cache (`Entry::moved_to`).
+  **An entry's images never change or go while anything holds it**: the
+  old entry keeps its page until the last sprite switched
+  (`PixelSprite::refresh`), entries expire only when the map alone holds
+  them, a page is cleared and reused (pool) or freed only once its last
+  entry is dropped. So a sprite updated late (or never) shows an old
+  image, not another sprite's. A page is
   read back only for picking, when a ray first comes near one of its
   sprites (again after more were added; same image and picks as the GPU
   path). gdext panics on engine calls from other threads, so no Rust code
@@ -132,6 +138,10 @@ while running (`on_set` marks them, applied in the next `process`).
   one `ArrayMesh`, one surface per material, cached by the meshes alone for
   any camera). Picking snaps the ray to the screen pixel center, as the
   shader decides there.
+- The renderer refreshes every sprite each frame (`PixelSprite::refresh`:
+  show what was rendered, follow moves and the target's rotation); sprites
+  have no `process` of their own, so those of paused or disabled bodies
+  keep up (trap's world pause keeps only renderers and models running).
 - Sprites are cached by a pose key (scene, meshes, materials, camera rotation relative to the
   target, rounded mesh transforms), shared by all targets in it and kept
   `keep_time` after their last use. The target's own rotation re-renders at

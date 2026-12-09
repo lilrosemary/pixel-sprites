@@ -287,10 +287,10 @@ pub struct Entry {
     /// Textures of the sprite owned on the GPU path.
     color_rd: Rid,
     data_rd: Rid,
-    /// Changes when the sprite's textures or place in them changed (moved
-    /// to another page): sprites showing it copy its parameters again, see
-    /// [`Entry::apply_to`].
-    pub version: u32,
+    /// Its copy in another page (the sprite was moved): sprites showing this
+    /// entry switch to it. This one's images stay as they are, its page
+    /// lives as long as anything holds the entry.
+    pub moved_to: Option<EntryRef>,
     textures: Vec<Gd<Texture2D>>,
     /// Atlas page holding the images (page mode) and where in it.
     page: Option<PageRef>,
@@ -318,7 +318,7 @@ impl Default for Entry {
             size: Vector2i::ZERO,
             color_rd: Rid::Invalid,
             data_rd: Rid::Invalid,
-            version: 0,
+            moved_to: None,
             textures: Vec::new(),
             page: None,
             moving: false,
@@ -538,6 +538,7 @@ impl Shelves {
 /// Sprite moved from a mostly empty page into the open one: its color and
 /// data regions are copied in a pass.
 struct Move {
+    key: PoseKey,
     entry: EntryRef,
     /// Texture of the page it's in, and where.
     from: Gd<Texture2D>,
@@ -898,6 +899,11 @@ impl SpriteCache {
         self.view.iter().all(|plane| plane.distance_to(origin) <= radius)
     }
 
+    /// Use an entry a sprite found by [`Entry::moved_to`].
+    pub fn retain_entry(&mut self, entry: &EntryRef) {
+        entry.borrow_mut().users += 1;
+    }
+
     pub fn release(&mut self, entry: &EntryRef) {
         let mut entry = entry.borrow_mut();
         entry.users -= 1;
@@ -963,9 +969,13 @@ impl SpriteCache {
         let expired: Vec<PoseKey> = self
             .entries
             .iter()
-            .filter(|(_, entry)| {
-                let entry = entry.borrow();
-                entry.users <= 0 && entry.is_ready && now - entry.unused_since > keep_time
+            .filter(|(_, entry_ref)| {
+                let entry = entry_ref.borrow();
+                // held by the map only: not shown, moved from or drawn
+                entry.users <= 0
+                    && Rc::strong_count(entry_ref) == 1
+                    && entry.is_ready
+                    && now - entry.unused_since > keep_time
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -1107,8 +1117,10 @@ impl SpriteCache {
             return;
         }
         let mut jobs = std::mem::take(&mut self.queue);
-        // moved sprites that expired meanwhile stay where they are
-        self.moves.retain(|m| m.entry.borrow().page.is_some());
+        // not those that expired meanwhile
+        let entries = &self.entries;
+        self.moves
+            .retain(|m| entries.get(&m.key).is_some_and(|entry| Rc::ptr_eq(entry, &m.entry)));
         if jobs.is_empty() && self.moves.is_empty() {
             return;
         }
@@ -1472,8 +1484,9 @@ impl SpriteCache {
         }))
     }
 
-    /// Let the moved sprites use the page they were copied into: their
-    /// materials (shown by sprites already) are pointed at it.
+    /// The moved sprites' entries are replaced by new ones in the page they
+    /// were copied into. The old ones (and their page) stay untouched until
+    /// the last sprite showing them has switched ([`Entry::moved_to`]).
     fn finish_moves(&mut self) {
         let moved = std::mem::take(&mut self.moving);
         for moved in moved {
@@ -1484,17 +1497,29 @@ impl SpriteCache {
                 continue;
             };
             let texture: Gd<Texture2D> = texture.upcast();
-            let mut entry = moved.entry.borrow_mut();
-            entry.moving = false;
-            if entry.page.is_none() {
+            let Some(current) = self.entries.get_mut(&moved.key) else {
+                continue;
+            };
+            if !Rc::ptr_eq(current, &moved.entry) {
                 continue;
             }
-            entry.color_origin = moved.slot;
-            entry.data_origin = moved.slot + self.data_offset;
-            entry.page = Some(page.clone());
-            entry.textures = vec![texture.clone(), texture.clone()];
-            // sprites showing it copy the new place
-            entry.version += 1;
+            let mut old = moved.entry.borrow_mut();
+            let new = Rc::new(RefCell::new(Entry {
+                is_ready: true,
+                unused_since: now(),
+                rect: old.rect,
+                depth_range: old.depth_range,
+                pixels_per_unit: old.pixels_per_unit,
+                size: old.size,
+                textures: vec![texture.clone(), texture],
+                page: Some(page),
+                color_origin: moved.slot,
+                data_origin: moved.slot + self.data_offset,
+                shadow_mesh: old.shadow_mesh.clone(),
+                ..Default::default()
+            }));
+            old.moved_to = Some(new.clone());
+            *current = new;
             self.stats.moved += 1;
         }
     }
@@ -1507,8 +1532,8 @@ impl SpriteCache {
         }
         let open = self.open_page.clone();
         // live area and sprites per closed page
-        let mut pages: Vec<(PageRef, i32, Vec<EntryRef>)> = Vec::new();
-        for entry_ref in self.entries.values() {
+        let mut pages: Vec<(PageRef, i32, Vec<(PoseKey, EntryRef)>)> = Vec::new();
+        for (key, entry_ref) in &self.entries {
             let entry = entry_ref.borrow();
             let Some(page) = &entry.page else {
                 continue;
@@ -1520,9 +1545,9 @@ impl SpriteCache {
             match pages.iter_mut().find(|(p, _, _)| Rc::ptr_eq(p, page)) {
                 Some((_, total, entries)) => {
                     *total += area;
-                    entries.push(entry_ref.clone());
+                    entries.push((key.clone(), entry_ref.clone()));
                 }
-                None => pages.push((page.clone(), area, vec![entry_ref.clone()])),
+                None => pages.push((page.clone(), area, vec![(key.clone(), entry_ref.clone())])),
             }
         }
         let limit = (PAGE_WIDTH * PAGE_HEIGHT) as f32 * MOVE_BELOW;
@@ -1533,10 +1558,11 @@ impl SpriteCache {
             let Some(texture) = page.borrow().viewport.get_texture() else {
                 continue;
             };
-            for entry_ref in entries {
+            for (key, entry_ref) in entries {
                 let mut entry = entry_ref.borrow_mut();
                 entry.moving = true;
                 self.moves.push(Move {
+                    key,
                     entry: entry_ref.clone(),
                     from: texture.clone().upcast(),
                     color_origin: entry.color_origin,
