@@ -85,6 +85,10 @@ pub struct PixelSprite {
 
     highlight: Color,
 
+    // the default Color is opaque black
+    #[init(val = Color::from_rgba(0., 0., 0., 0.))]
+    flash: Color,
+
     /// Color blended over the sprite as a gradient: its alpha is the
     /// strength on the side [member tint_angle] points to, fading to none on
     /// the opposite side. Applied before the renderer's color settings
@@ -245,6 +249,21 @@ impl PixelSprite {
     #[func]
     pub fn get_highlight(&self) -> Color {
         self.highlight
+    }
+
+    /// Blend a flat color over the whole sprite, body and outline (not the
+    /// sprite's own outline, [member outline_color]), its alpha being the
+    /// opacity, e.g. while the body is hurt. Unlit, independent of the
+    /// highlight. Transparent color removes it.
+    #[func]
+    pub fn set_flash(&mut self, color: Color) {
+        self.flash = color;
+        self.set_parameter("flash_color", color.to_variant());
+    }
+
+    #[func]
+    pub fn get_flash(&self) -> Color {
+        self.flash
     }
 
     #[func]
@@ -441,6 +460,7 @@ impl PixelSprite {
             let cache = self.cache.clone()?;
             self.material = Some(cache.borrow_mut().new_sprite_material());
             self.set_parameter("highlight_color", self.highlight.to_variant());
+            self.set_parameter("flash_color", self.flash.to_variant());
             self.apply_tint();
             self.set_parameter("see_through", self.see_through.to_variant());
             self.set_parameter("sprite_outline_color", self.outline_color.to_variant());

@@ -112,6 +112,9 @@ fewer sprites to render and keep.
 
 - `PixelSprite.set_highlight(color)` lights the body (e.g. a selected
   target), alpha is the strength.
+- `PixelSprite.set_flash(color)` blends a flat color over the whole sprite
+  (body and outline, not the sprite's own outline), alpha is the opacity,
+  e.g. while the body is hurt. Shows together with the highlight.
 - `PixelSprite.outline_color` / `outline_width` (1 or 2): the sprite's own
   outline, drawn around the body's outline (the renderer's) in sprite
   pixels, e.g. white around the targeted NPC. Transparent = off (default),

@@ -157,7 +157,7 @@ while running (`on_set` marks them, applied in the next `process`).
   removed under the target.
 - Every `PixelSprite` has its own quad material
   (`SpriteCache::new_sprite_material`, kept up to date with the style by
-  the cache): per-sprite values (highlight, tint, outline, see-through) are
+  the cache): per-sprite values (highlight, flash, tint, outline, see-through) are
   its parameters, the shown entry's images (textures, rect, depth range,
   atlas origins) are copied onto it (`Entry::apply_to`) when a pose is
   shown and again when the entry's `version` changes (moved to another

@@ -120,6 +120,11 @@ uniform float highlight_pulse : hint_range(0., 1.) = 0.35;
 uniform float highlight_pulse_speed = 4.;
 uniform float highlight_whiten : hint_range(0., 1.) = 0.5;
 
+group_uniforms flash;
+// Per sprite (PixelSprite.set_flash): a flat color over the body and its
+// outline (not the sprite's own outline), its alpha being the opacity
+uniform vec4 flash_color : source_color = vec4(0.);
+
 group_uniforms sprite_outline;
 // Per sprite (PixelSprite.outline_*): a second outline around the body's
 // outline (e.g. a selected target), in sprite pixels, its alpha dithering it,
@@ -393,6 +398,7 @@ void fragment() {
 	vec3 emission = vec3(0.);
 	vec3 normal = vec3(0., 0., 1.);
 	bool lit = false;
+	float flash = flash_color.a;
 	float depth = -depth_range;
 	if (color.a <= 0.) {
 		// outline: the nearest body pixel within the outline's width
@@ -445,6 +451,7 @@ void fragment() {
 				discard;
 			}
 			emission = sprite_outline_color.rgb;
+			flash = 0.;
 		} else {
 			vec3 outline = mix(outline_color.rgb, stylize(tint(body, px, size)) * outline_tint_shade, outline_tint);
 			float alpha = mix(outline_color.a, 1., highlight_color.a);
@@ -509,12 +516,13 @@ void fragment() {
 		emission += mix(highlight_color.rgb, vec3(1.), silhouette ? highlight_whiten : 0.) * light;
 	}
 	if (lit) {
-		ALBEDO = albedo;
+		ALBEDO = albedo * (1. - flash);
 	} else {
 		ALBEDO = vec3(0.);
 		emission += albedo;
 	}
-	EMISSION = emission;
+	// unlit, so it shows the same in the dark
+	EMISSION = mix(emission, flash_color.rgb, flash);
 	NORMAL = normal;
 	vec3 surface = QUAD_VERTEX + vec3(0., 0., depth);
 	if (see_through && see_through_enabled && !IN_SHADOW_PASS) {
