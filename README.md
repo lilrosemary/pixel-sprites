@@ -1,6 +1,6 @@
 # Pixel sprites
 
-Draws 3D bodies (characters, props) in Godot (4.5+) as lit pixel art
+Draws 3D bodies (characters, props) in Godot (4.7+) as lit pixel art
 sprites: each body is rendered into a small sprite at a fixed resolution
 and shown on a camera facing quad that is lit, shadowed and intersects
 the world like the meshes would. Animations (also skinned meshes) and
@@ -9,7 +9,8 @@ renderer: Forward+, Mobile and Compatibility (also on the web).
 
 Written in Rust with [gdext](https://github.com/godot-rust/gdext). The
 crate is in `rust/` (ignored by Godot through `rust/.gdignore`),
-`pixel_sprites.gdextension` tells Godot where the built library is. The
+`rust/pixel_sprites.gdextension` (copied into the project) tells Godot where the
+built library is. The
 two shaders are Godot files next to it.
 
 ## Use in a project
@@ -20,7 +21,9 @@ two shaders are Godot files next to it.
 2. Build the library: `cargo build` in `rust/` (the editor and debug
    exports load the debug build), `cargo build --release` for release
    exports. Other platforms need their Rust target (paths in
-   `pixel_sprites.gdextension`). Android: `build_android.sh` builds both
+   `rust/pixel_sprites.gdextension`). Copy `rust/pixel_sprites.gdextension` into the project
+   (e.g. to `res://`): it isn't in the addon's Godot files so that a game
+   can link the crate instead (below). Android: `build_android.sh` builds both
    (arm64-v8a, Android 24+), after a one-time
    `rustup target add aarch64-linux-android`, `cargo install cargo-ndk`
    and with `ANDROID_NDK_HOME` set.
@@ -37,6 +40,18 @@ drawn; removing the renderer draws them again. Skinned meshes are posed on
 the CPU (their arrays are read once per mesh), so skeleton animations
 show; so do blend shapes (the mesh instance's blend shape weights are mixed
 in on the CPU too, a changed weight renders the sprite again).
+
+### Linked into a game's own extension
+
+A game with a Rust crate of its own can link this one instead of step 2:
+one build, one library, no `pixel_sprites.gdextension` in the project.
+
+- `Cargo.toml`: `pixel_sprites = { path = "<addon>/rust" }`, with the same `godot`
+  version and `api-*` feature as this crate's.
+- `.cargo/config.toml`: `[env]` `GDRUST_MAIN_EXTENSION = "<the game's
+  ExtensionLibrary struct>"`, so only that one's entry point is built in.
+- The game's `on_stage_init` / `on_stage_deinit` call
+  `pixel_sprites::PixelSpritesExtension`'s (this also makes sure the crate is linked).
 
 ## Per sprite tint
 

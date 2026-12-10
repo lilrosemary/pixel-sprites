@@ -16,7 +16,9 @@ mod renderer;
 mod skin;
 mod sprite;
 
-struct PixelSpritesExtension;
+/// Public for a game's crate linking this one: its extension passes the
+/// stages on to this one's `on_stage_init` / `on_stage_deinit`.
+pub struct PixelSpritesExtension;
 
 #[gdextension]
 unsafe impl ExtensionLibrary for PixelSpritesExtension {}

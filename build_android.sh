@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the pixel_sprites library for Android into the paths pixel_sprites.gdextension
+# Build the pixel_sprites library for Android into the paths rust/pixel_sprites.gdextension
 # expects (rust/target/<rust target>/<profile>/libpixel_sprites.so), which Godot
 # packs into exported APKs:
 #

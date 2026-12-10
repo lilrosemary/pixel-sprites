@@ -61,7 +61,9 @@ pass `-c protocol.file.allow=always` to `git submodule update` and
 
 ## Structure
 
-Crate in `rust/` (`.gdignore`d), `pixel_sprites.gdextension`. Shaders
+Crate in `rust/` (`.gdignore`d) with `pixel_sprites.gdextension` (copied
+into projects using the addon's own library: veilways; trap links the
+crate into its own, see the README). Shaders
 `pixel_sprite.gdshader` (the quad) and `pixel_sprite_data.gdshader` (data
 pass) are Godot files. `PixelSpriteRenderer` (`renderer.rs`, a node) adds
 a `PixelSprite` (`sprite.rs`) to every target under its parent (by class

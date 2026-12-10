@@ -7,19 +7,17 @@ publish = false
 description = "Pixel sprites Godot addon: 3D bodies drawn as lit pixel art sprites"
 
 [lib]
-crate-type = ["cdylib"]
+# cdylib: the addon's own GDExtension; rlib: linked into a game's (README)
+crate-type = ["cdylib", "rlib"]
 
 # godot is pinned to 0.5.5 on every target (Cargo picks one 0.5.x per crate):
 # 0.5.6 doesn't compile for wasm32 (RustVariant asserts 8-byte alignment,
 # the opaque Variant is 4-byte aligned on 32-bit targets; still on gdext
 # master as of 2026-12-05).
-[dependencies]
-godot = { version = "=0.5.5", features = ["register-docs"] }
-
-# api-4-5: lowest Godot version the addon needs (Texture2DRD,
-# texture_get_data_async), runs in any newer Godot too
+# api-4-7: Cargo merges the features of a game's crate linking this one and
+# gdext allows one api-* only, so it must be the same in all of them.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-godot = { version = "=0.5.5", features = ["api-4-5"] }
+godot = { version = "=0.5.5", features = ["api-4-7", "register-docs"] }
 
 # Web build: single-threaded wasm (export with Thread Support off). The
 # prebuilt api-4-x bindings are 64-bit only, wasm32 needs api-custom, which
