@@ -56,6 +56,12 @@ pub struct PixelSpriteRenderer {
     #[export]
     excluded_classes: PackedStringArray,
 
+    /// Whether target nodes should be looked for in the whole scene tree or
+    /// just between this node's siblings.
+    #[export]
+    #[init(val = false)]
+    global_search: bool,
+
     /// Hover the target whose sprite is the nearest under the mouse.
     #[export]
     #[init(val = true)]
@@ -798,8 +804,9 @@ impl PixelSpriteRenderer {
     /// Targets under the renderer's parent.
     fn find_targets(&self) -> Vec<Gd<Node3D>> {
         let mut out = Vec::new();
-        if let Some(parent) = self.base().get_parent() {
-            self.collect_targets(&parent, &mut out);
+        let root = if self.global_search { self.base().get_tree().get_current_scene() } else { self.base().get_parent() };
+        if let Some(root) = root {
+            self.collect_targets(&root, &mut out);
         }
         out
     }
