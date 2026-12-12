@@ -30,7 +30,9 @@ two shaders are Godot files next to it.
 3. Add a `PixelSpriteRenderer` node to the scene and choose the bodies it
    draws: nodes of `target_class` (native class or `class_name`, also
    subclasses) or in `target_group` (default `pixel_sprite`) anywhere
-   under the renderer's parent, also those added later.
+   under the renderer's parent, also those added later. With
+   `global_search` it looks in the whole current scene instead (e.g. for
+   renderers kept together under one node).
 
 The renderer adds a `PixelSprite` child to every target. The body is every
 `MeshInstance3D` and root `CSGShape3D` under the target, except top level

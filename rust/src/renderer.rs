@@ -6,7 +6,7 @@ use godot::classes::image::Format;
 use godot::classes::notify::NodeNotification;
 use godot::classes::{
     Curve, Engine, INode, Image, ImageTexture, Input, InputEvent, InputEventMouse, InputEventMouseMotion, Node3D,
-    Texture2D, Time,
+    Texture2D, Time, Window,
 };
 use godot::prelude::*;
 
@@ -56,8 +56,9 @@ pub struct PixelSpriteRenderer {
     #[export]
     excluded_classes: PackedStringArray,
 
-    /// Whether target nodes should be looked for in the whole scene tree or
-    /// just between this node's siblings.
+    /// Look for targets in the whole current scene instead of under the
+    /// renderer's parent (also for nodes added later), e.g. for a renderer
+    /// kept in a group of renderers.
     #[export]
     #[init(val = false)]
     global_search: bool,
@@ -444,11 +445,8 @@ impl PixelSpriteRenderer {
             // own atlas viewports
             return;
         }
-        let under_parent = self
-            .base()
-            .get_parent()
-            .is_some_and(|parent| parent.is_ancestor_of(&node));
-        if under_parent && self.is_target(node.clone()) {
+        let in_search_root = self.search_root().is_some_and(|root| root.is_ancestor_of(&node));
+        if in_search_root && self.is_target(node.clone()) {
             if let Ok(target) = node.try_cast::<Node3D>() {
                 self.attach_deferred(vec![target]);
             }
@@ -801,11 +799,24 @@ impl PixelSpriteRenderer {
         }
     }
 
-    /// Targets under the renderer's parent.
+    /// The node targets are looked for under: the renderer's parent, or with
+    /// [member global_search] the current scene (the tree's root while there
+    /// is none).
+    fn search_root(&self) -> Option<Gd<Node>> {
+        if self.global_search {
+            let tree = self.base().get_tree();
+            // `.into()`: `get_root()` is an Option with the prebuilt API
+            let root: Option<Gd<Window>> = tree.get_root().into();
+            tree.get_current_scene().or_else(|| root.map(Gd::upcast))
+        } else {
+            self.base().get_parent()
+        }
+    }
+
+    /// Targets under the search root.
     fn find_targets(&self) -> Vec<Gd<Node3D>> {
         let mut out = Vec::new();
-        let root = if self.global_search { self.base().get_tree().get_current_scene() } else { self.base().get_parent() };
-        if let Some(root) = root {
+        if let Some(root) = self.search_root() {
             self.collect_targets(&root, &mut out);
         }
         out

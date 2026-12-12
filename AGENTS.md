@@ -66,8 +66,10 @@ into projects using the addon's own library: veilways; trap links the
 crate into its own, see the README). Shaders
 `pixel_sprite.gdshader` (the quad) and `pixel_sprite_data.gdshader` (data
 pass) are Godot files. `PixelSpriteRenderer` (`renderer.rs`, a node) adds
-a `PixelSprite` (`sprite.rs`) to every target under its parent (by class
-or group `pixel_sprite`, also added later). All its exports may change
+a `PixelSprite` (`sprite.rs`) to every target under its parent, or the
+current scene with `global_search` (`search_root`, used both at the start
+and by `_on_node_added`) (by class or group `pixel_sprite`, also added
+later). All its exports may change
 while running (`on_set` marks them, applied in the next `process`).
 
 - A sprite is a camera facing quad through the target's origin showing
