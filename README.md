@@ -91,7 +91,7 @@ the editor's help for each):
 | Group | Properties |
 |---|---|
 | (targets) | `target_class`, `target_group`, `excluded_classes`, `hover`, `atlas_pages`, `pass_budget_ms` |
-| (updates) | `update_interval` (seconds between re-renders of rotated or animated bodies), `update_stagger`, `keep_time` |
+| (updates) | `update_interval` (seconds between re-renders of rotated or animated bodies), `update_stagger`, `keep_time`, `ram_cache_mb`, `ram_keep_time` |
 | Rendering | `pixels_per_unit`, `view_angles` (0 = exact camera, 8 = like 8-directional sprite sheets), `snap_to_pixels`, `alpha_dither`, `depth_bias` |
 | Outline | `outline_color`, `outline_width`, `outline_in_screen_pixels`, `outline_corners`, `outline_tint`, `outline_tint_shade` |
 | Edges | `inner_outline`, `depth_edge`, `edge_highlight`, `normal_edge` |
@@ -184,7 +184,11 @@ var image: Image = await icon.finished
 
 Sprites are cached by pose (scene of the body, its meshes and materials, camera rotation relative to
 it, rounded mesh transforms), shared by all bodies in that pose and kept
-`keep_time` after their last use. All sprites requested in a frame are
+`keep_time` after their last use. Then their images (and shadow mesh) go
+to RAM, up to `ram_cache_mb` (default 512, least recently used out first)
+for `ram_keep_time` (default 120 s) after their last use: a pose seen again
+is uploaded from there instead of rendered (on the GPU path at once, in
+page mode copied into the open page in the next pass). 0 MB turns it off. All sprites requested in a frame are
 rendered in one pass into an atlas: colors lit by white ambient light only
 and data (view space normal, depth from the origin,
 `pixel_sprite_data.gdshader`).

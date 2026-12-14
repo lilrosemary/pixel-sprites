@@ -148,7 +148,18 @@ while running (`on_set` marks them, applied in the next `process`).
   keep up (trap's world pause keeps only renderers and models running).
 - Sprites are cached by a pose key (scene, meshes, materials, camera rotation relative to the
   target, rounded mesh transforms), shared by all targets in it and kept
-  `keep_time` after their last use. The target's own rotation re-renders at
+  `keep_time` after their last use, then kept in RAM (`RamCache`:
+  `ram_cache_mb`, LRU, `ram_keep_time` after the last use; images, shadow
+  mesh, the bytes counted are the images, key and shadow mesh estimate):
+  `retain` of a stored pose makes a ready entry from it at once on the GPU
+  path (`upload_sprite`) or queues a `Move` with `restore` (the images in
+  an `ImageTexture`, colors above data) copied into the open page, which
+  fills the waiting entry itself. GPU path entries have their images
+  (downloaded for picking); in page mode a page is read back once when its
+  first sprite expires and all its sprites take their images
+  (`read_page_images`; moved entries keep theirs). Sprites of the open page
+  don't expire (nothing would be freed, and it would be read back each
+  pass). The target's own rotation re-renders at
   once, camera rotation and animations only on `update_sprite` (every
   `update_interval`, optionally staggered, so animations are stepped;
   sprites out of view or hidden wait until they may be seen). An update

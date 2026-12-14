@@ -85,6 +85,22 @@ pub struct PixelSpriteRenderer {
     #[init(val = 5.)]
     keep_time: f64,
 
+    /// Megabytes of RAM the sprites expired after [member keep_time] may
+    /// take: their images are kept there and uploaded again when their pose
+    /// shows up, instead of being rendered again. The least recently used
+    /// go first once it's full. 0 = no RAM cache. In page mode (see
+    /// [member atlas_pages]) a page is read back (a stall) when its first
+    /// sprite expires, once per page.
+    #[export(range = (0., 2048., 1., or_greater))]
+    #[init(val = 512.)]
+    ram_cache_mb: f64,
+
+    /// Seconds after its last use a sprite is kept in RAM (see
+    /// [member ram_cache_mb]).
+    #[export]
+    #[init(val = 120.)]
+    ram_keep_time: f64,
+
     /// Render sprites into atlas pages they're drawn from even where they
     /// could be copied on the GPU into textures of their own. Without a
     /// RenderingDevice on the main thread (Compatibility renderer, separate
@@ -409,9 +425,13 @@ impl PixelSpriteRenderer {
     /// back sprites (`read_ms`), creating materials (`finish_ms`) and posing
     /// skinned meshes (`skin_ms`), the last `atlas` size, atlas `pages`
     /// created, `pages_reused` from the pool, `live_pages`, sprites `moved`
-    /// out of mostly empty pages and `reads` of pages for picking, and
-    /// whether sprites are copied on the GPU (`gpu_copy`, otherwise atlas
-    /// pages are used).
+    /// out of mostly empty pages and `reads` of pages (for picking or the RAM
+    /// cache), whether sprites are copied on the GPU (`gpu_copy`, otherwise
+    /// atlas pages are used), and of the RAM cache (see
+    /// [member ram_cache_mb]): sprites `stored` in it, `restored` from it
+    /// and `ram_dropped` from it, milliseconds spent storing (`store_ms`,
+    /// page reads included) and restoring (`restore_ms`), and the sprites
+    /// in it now (`ram_sprites`, `ram_mb`).
     #[func]
     pub fn get_render_stats(&self) -> VarDictionary {
         self.cache
@@ -666,6 +686,8 @@ impl PixelSpriteRenderer {
             outline_in_screen_pixels: self.outline_in_screen_pixels,
             snap_to_pixels: self.snap_to_pixels,
             keep_time: self.keep_time,
+            ram_bytes: (self.ram_cache_mb.max(0.) * 1024. * 1024.) as u64,
+            ram_keep_time: self.ram_keep_time,
             pass_budget_usec: (self.pass_budget_ms.max(0.) * 1000.) as u64,
             atlas_pages: self.atlas_pages,
             excluded_classes: self.excluded_classes.as_slice().iter().map(StringName::from).collect(),

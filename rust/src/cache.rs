@@ -25,12 +25,20 @@
 //! read back only for picking, when a ray first comes near one of its
 //! sprites (again after it got more sprites).
 //!
+//! Expired sprites go to a second level in RAM (`Settings::ram_bytes`,
+//! `Settings::ram_keep_time`): their images (and shadow mesh) are kept and
+//! uploaded again when the pose shows up, instead of rendering it. On the
+//! GPU path the images for picking are there already; in page mode a closed
+//! page is read back once when its first sprite expires (sprites of the open
+//! page don't expire: they would free nothing). Restored sprites are copied
+//! into the open page like moved ones.
+//!
 //! Each sprite also gets a shadow mesh: the pose's meshes merged into one
 //! ArrayMesh, cached by the meshes alone (any camera rotation), drawn instead
 //! of the body's meshes so the shadow changes with the sprite.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,9 +57,9 @@ use godot::classes::rendering_device::{DataFormat, TextureUsageBits};
 use godot::classes::sub_viewport::UpdateMode;
 use godot::classes::viewport::{Msaa, ScreenSpaceAa};
 use godot::classes::{
-    ArrayMesh, BaseMaterial3D, Camera3D, CanvasItemMaterial, Environment, Image, Material, Mesh, MeshInstance3D,
-    PointMesh, QuadMesh, RdTextureFormat, RdTextureView, RenderingDevice, RenderingServer, Shader, ShaderMaterial,
-    Sprite2D, SubViewport, SurfaceTool, Texture2D, Texture2Drd, Time, World3D,
+    ArrayMesh, BaseMaterial3D, Camera3D, CanvasItemMaterial, Environment, Image, ImageTexture, Material, Mesh,
+    MeshInstance3D, PointMesh, QuadMesh, RdTextureFormat, RdTextureView, RenderingDevice, RenderingServer, Shader,
+    ShaderMaterial, Sprite2D, SubViewport, SurfaceTool, Texture2D, Texture2Drd, Time, World3D,
 };
 use godot::prelude::*;
 
@@ -132,6 +140,10 @@ pub struct Settings {
     pub snap_to_pixels: bool,
     /// Seconds a sprite nobody shows is kept.
     pub keep_time: f64,
+    /// Bytes the expired sprites kept in RAM may take (0: none are kept).
+    pub ram_bytes: u64,
+    /// Seconds after its last use a sprite is kept in RAM.
+    pub ram_keep_time: f64,
     /// Nodes of these classes (and their children) aren't part of a body.
     pub excluded_classes: Vec<StringName>,
     /// Render into atlas pages even when sprites could be copied on the GPU.
@@ -304,6 +316,107 @@ pub struct Entry {
     /// after the sprite is ready.
     color_image: Option<Vec<u8>>,
     data_image: Option<Vec<u8>>,
+}
+
+/// Expired sprite kept in RAM, see [`SpriteCache::store`].
+struct Stored {
+    rect: Rect2,
+    depth_range: f32,
+    pixels_per_unit: f32,
+    size: Vector2i,
+    /// RGBA8 pixels of the color and data images.
+    color: Vec<u8>,
+    data: Vec<u8>,
+    shadow_mesh: Option<Gd<ArrayMesh>>,
+    /// Format of the textures (GPU path).
+    format: DataFormat,
+    /// Place in [`RamCache::order`].
+    order: (u64, u64),
+    /// Bytes counted for it (not its shadow mesh, shared).
+    bytes: u64,
+}
+
+/// Second level of the cache: expired sprites in RAM, least recently used
+/// first out.
+#[derive(Default)]
+struct RamCache {
+    sprites: HashMap<PoseKey, Stored>,
+    /// Keys by last use (milliseconds) and a counter.
+    order: BTreeMap<(u64, u64), PoseKey>,
+    /// Shadow meshes held by the stored sprites: users and bytes.
+    shadows: HashMap<InstanceId, (u32, u64)>,
+    bytes: u64,
+    counter: u64,
+}
+
+impl RamCache {
+    fn insert(&mut self, key: PoseKey, mut stored: Stored, unused_since: f64) {
+        self.remove(&key);
+        self.counter += 1;
+        stored.order = ((unused_since.max(0.) * 1000.) as u64, self.counter);
+        stored.bytes = (stored.color.len() + stored.data.len()) as u64 + key_bytes(&key) * 2 + 128;
+        self.bytes += stored.bytes;
+        if let Some(mesh) = &stored.shadow_mesh {
+            let held = self
+                .shadows
+                .entry(mesh.instance_id())
+                .or_insert_with(|| (0, mesh_bytes(mesh)));
+            if held.0 == 0 {
+                self.bytes += held.1;
+            }
+            held.0 += 1;
+        }
+        self.order.insert(stored.order, key.clone());
+        self.sprites.insert(key, stored);
+    }
+
+    fn remove(&mut self, key: &PoseKey) -> Option<Stored> {
+        let stored = self.sprites.remove(key)?;
+        self.order.remove(&stored.order);
+        self.bytes -= stored.bytes;
+        if let Some(mesh) = &stored.shadow_mesh
+            && let Some(held) = self.shadows.get_mut(&mesh.instance_id())
+        {
+            held.0 -= 1;
+            if held.0 == 0 {
+                self.bytes -= held.1;
+                self.shadows.remove(&mesh.instance_id());
+            }
+        }
+        Some(stored)
+    }
+
+    /// Drop the sprites unused since before `oldest` (seconds), then the
+    /// least recently used ones until they fit `max_bytes`. Number dropped.
+    fn trim(&mut self, oldest: f64, max_bytes: u64) -> u64 {
+        let oldest = (oldest.max(0.) * 1000.) as u64;
+        let mut dropped = 0;
+        while let Some((&(time, _), key)) = self.order.first_key_value() {
+            if time >= oldest && self.bytes <= max_bytes {
+                break;
+            }
+            let key = key.clone();
+            self.remove(&key);
+            dropped += 1;
+        }
+        dropped
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Approximate bytes of a pose key.
+fn key_bytes(key: &PoseKey) -> u64 {
+    (key.shadow.source.len() + (key.shadow.values.len() + key.view.len()) * 4) as u64
+}
+
+/// Approximate bytes of a mesh's vertex and index data.
+fn mesh_bytes(mesh: &Gd<ArrayMesh>) -> u64 {
+    (0..mesh.get_surface_count())
+        .map(|i| mesh.surface_get_array_len(i) as u64 * 32 + mesh.surface_get_array_index_len(i) as u64 * 4)
+        .sum()
 }
 
 impl Default for Entry {
@@ -549,6 +662,9 @@ struct Move {
     /// pass's pages that is.
     slot: Vector2i,
     page: usize,
+    /// Restored from RAM (`from` holds its images): the entry itself gets
+    /// the copy, it isn't replaced.
+    restore: bool,
 }
 
 /// Sprite waiting for or being rendered in an atlas pass.
@@ -643,6 +759,8 @@ pub struct SpriteCache {
     /// Whether the pass being drawn is copied on the GPU.
     gpu_copy: bool,
     downloads: Rc<RefCell<Vec<Download>>>,
+    /// Expired sprites kept in RAM.
+    ram: RamCache,
     /// Shared by all sprites.
     pub quad_mesh: Gd<QuadMesh>,
     this: Weak<RefCell<SpriteCache>>,
@@ -673,6 +791,13 @@ struct Stats {
     reads: u64,
     /// Sprites moved out of mostly empty pages.
     moved: u64,
+    /// Sprites put into RAM, restored from it, dropped from it, and
+    /// microseconds spent storing (reading pages back) and restoring.
+    stored: u64,
+    restored: u64,
+    ram_dropped: u64,
+    store_usec: u64,
+    restore_usec: u64,
 }
 
 impl SpriteCache {
@@ -749,6 +874,7 @@ impl SpriteCache {
                 gpu_available: renders_on_this_thread(),
                 gpu_copy: false,
                 downloads: Rc::default(),
+                ram: RamCache::default(),
                 quad_mesh: QuadMesh::new_gd(),
                 this: this.clone(),
                 post_draw: None,
@@ -842,6 +968,13 @@ impl SpriteCache {
             "moved" => s.moved as i64,
             "reads" => s.reads as i64,
             "gpu_copy" => self.gpu_available && !self.settings.atlas_pages,
+            "stored" => s.stored as i64,
+            "restored" => s.restored as i64,
+            "ram_dropped" => s.ram_dropped as i64,
+            "store_ms" => s.store_usec as f64 / 1000.,
+            "restore_ms" => s.restore_usec as f64 / 1000.,
+            "ram_sprites" => self.ram.sprites.len() as i64,
+            "ram_mb" => self.ram.bytes as f64 / (1024. * 1024.),
         }
     }
 
@@ -858,6 +991,7 @@ impl SpriteCache {
                 }
                 entry.clone()
             }
+            None if self.ram.sprites.contains_key(&pose.key) => self.restore(&pose.key),
             None => {
                 self.pose_skins(&mut pose);
                 let entry = Rc::new(RefCell::new(Entry {
@@ -893,6 +1027,7 @@ impl SpriteCache {
             .chain(&self.rendering)
             .filter(|job| job.urgent)
             .count()
+            + self.moves.iter().chain(&self.moving).filter(|m| m.restore).count()
     }
 
     fn in_view(&self, origin: Vector3, radius: f32) -> bool {
@@ -966,24 +1101,37 @@ impl SpriteCache {
         self.until_cleanup = CLEANUP_INTERVAL;
         let now = now();
         let keep_time = self.settings.keep_time;
+        let open = self.open_page.clone();
         let expired: Vec<PoseKey> = self
             .entries
             .iter()
             .filter(|(_, entry_ref)| {
                 let entry = entry_ref.borrow();
-                // held by the map only: not shown, moved from or drawn
+                // held by the map only: not shown, moved from or drawn; not
+                // in the open page (kept anyway, nothing would be freed)
                 entry.users <= 0
                     && Rc::strong_count(entry_ref) == 1
                     && entry.is_ready
                     && now - entry.unused_since > keep_time
+                    && !(open.is_some()
+                        && entry
+                            .page
+                            .as_ref()
+                            .zip(open.as_ref())
+                            .is_some_and(|(a, b)| Rc::ptr_eq(a, b)))
             })
             .map(|(key, _)| key.clone())
             .collect();
         for key in expired {
-            if let Some(entry) = self.entries.remove(&key) {
+            if let Some(entry) = self.entries.get(&key).cloned() {
+                self.store(&key, &entry);
+                self.entries.remove(&key);
                 self.free_textures(&mut entry.borrow_mut());
             }
         }
+        self.stats.ram_dropped += self
+            .ram
+            .trim(now - self.settings.ram_keep_time, self.settings.ram_bytes);
         self.move_from_empty_pages();
         // referenced only here
         self.shadow_meshes
@@ -1002,6 +1150,7 @@ impl SpriteCache {
         for entry in entries {
             self.free_textures(&mut entry.borrow_mut());
         }
+        self.ram.clear();
         self.queue.clear();
         self.rendering.clear();
         self.open_page = None;
@@ -1009,6 +1158,143 @@ impl SpriteCache {
         self.moves.clear();
         self.moving.clear();
         self.clear_instances();
+    }
+
+    /// Keep an expiring entry's images in RAM (unless RAM is off). In page
+    /// mode its page is read back if the images aren't there (once: the
+    /// images of all its sprites are taken).
+    fn store(&mut self, key: &PoseKey, entry_ref: &EntryRef) {
+        if self.settings.ram_bytes == 0 || self.settings.ram_keep_time <= 0. {
+            return;
+        }
+        let start = usec();
+        if !entry_ref.borrow().has_images() {
+            self.read_page_images(entry_ref);
+        }
+        let mut entry = entry_ref.borrow_mut();
+        let (Some(color), Some(data)) = (entry.color_image.take(), entry.data_image.take()) else {
+            return;
+        };
+        let format = match RenderingServer::singleton().get_rendering_device() {
+            Some(mut rd) if entry.color_rd.is_valid() => rd
+                .texture_get_format(entry.color_rd)
+                .map_or(DataFormat::R8G8B8A8_UNORM, |format| format.get_format()),
+            _ => DataFormat::R8G8B8A8_UNORM,
+        };
+        let stored = Stored {
+            rect: entry.rect,
+            depth_range: entry.depth_range,
+            pixels_per_unit: entry.pixels_per_unit,
+            size: entry.size,
+            color,
+            data,
+            shadow_mesh: entry.shadow_mesh.clone(),
+            format,
+            order: (0, 0),
+            bytes: 0,
+        };
+        self.ram.insert(key.clone(), stored, entry.unused_since);
+        self.stats.stored += 1;
+        self.stats.store_usec += usec() - start;
+    }
+
+    /// Read the entry's page back (page mode) and give its sprites lacking
+    /// them their images.
+    fn read_page_images(&mut self, entry: &EntryRef) {
+        let Some(page) = entry.borrow().page.clone() else {
+            return;
+        };
+        let cached = page.borrow().image.clone();
+        let image = cached.or_else(|| {
+            self.stats.reads += 1;
+            page.borrow()
+                .viewport
+                .get_texture()
+                .and_then(|texture| texture.get_image())
+                .map(|mut image| {
+                    image.convert(Format::RGBA8);
+                    image
+                })
+        });
+        let Some(image) = image else {
+            return;
+        };
+        for entry_ref in self.entries.values() {
+            let Ok(mut entry) = entry_ref.try_borrow_mut() else {
+                continue;
+            };
+            if !entry.is_ready || entry.has_images() || !entry.page.as_ref().is_some_and(|p| Rc::ptr_eq(p, &page)) {
+                continue;
+            }
+            let size = entry.size;
+            let color = image.get_region(Rect2i::new(entry.color_origin, size));
+            let data = image.get_region(Rect2i::new(entry.data_origin, size));
+            entry.color_image = color.map(|region| region.get_data().to_vec());
+            entry.data_image = data.map(|region| region.get_data().to_vec());
+        }
+    }
+
+    /// New entry of a sprite kept in RAM: on the GPU path ready at once,
+    /// in page mode once it's copied into the open page in the next pass.
+    fn restore(&mut self, key: &PoseKey) -> EntryRef {
+        let start = usec();
+        let stored = self.ram.remove(key).expect("stored sprite");
+        let gpu = self.gpu_available && !self.settings.atlas_pages;
+        let mut entry = Entry {
+            rect: stored.rect,
+            depth_range: stored.depth_range,
+            pixels_per_unit: stored.pixels_per_unit,
+            size: stored.size,
+            shadow_mesh: stored.shadow_mesh,
+            ..Default::default()
+        };
+        let mut from = None;
+        if gpu && let Some(mut rd) = RenderingServer::singleton().get_rendering_device() {
+            entry.color_rd = upload_sprite(&mut rd, stored.format, stored.size, &stored.color);
+            entry.data_rd = upload_sprite(&mut rd, stored.format, stored.size, &stored.data);
+            entry.textures = [entry.color_rd, entry.data_rd]
+                .into_iter()
+                .map(|rid| {
+                    let mut texture = Texture2Drd::new_gd();
+                    texture.set_texture_rd_rid(rid);
+                    texture.upcast()
+                })
+                .collect();
+            entry.is_ready = true;
+        } else {
+            // colors above the data, copied into a page in the next pass
+            let mut pixels = stored.color.clone();
+            pixels.extend_from_slice(&stored.data);
+            let image = Image::create_from_data(
+                stored.size.x,
+                stored.size.y * 2,
+                false,
+                Format::RGBA8,
+                &PackedByteArray::from(pixels),
+            );
+            from = image.as_ref().and_then(ImageTexture::create_from_image);
+        }
+        entry.color_image = Some(stored.color);
+        entry.data_image = Some(stored.data);
+        let entry = Rc::new(RefCell::new(entry));
+        self.entries.insert(key.clone(), entry.clone());
+        if let Some(from) = from {
+            self.moves.push(Move {
+                key: key.clone(),
+                entry: entry.clone(),
+                from: from.upcast(),
+                color_origin: Vector2i::ZERO,
+                data_origin: Vector2i::new(0, stored.size.y),
+                size: stored.size,
+                slot: Vector2i::ZERO,
+                page: 0,
+                restore: true,
+            });
+            self.schedule();
+        }
+        self.stats.restored += 1;
+        self.stats.restore_usec += usec() - start;
+        entry
     }
 
     /// Replace the skinned meshes (and meshes with blend shape weights) of the
@@ -1165,7 +1451,7 @@ impl SpriteCache {
         if !self.gpu_copy {
             for mut moved in std::mem::take(&mut self.moves) {
                 // into the pass's pages, a new one only for moves alone
-                let more = targets.is_empty();
+                let more = targets.is_empty() || moved.restore;
                 match self.place_in_pass(&mut targets, moved.size, more) {
                     Some((page, slot)) => {
                         moved.page = page;
@@ -1503,6 +1789,15 @@ impl SpriteCache {
             if !Rc::ptr_eq(current, &moved.entry) {
                 continue;
             }
+            if moved.restore {
+                let mut entry = moved.entry.borrow_mut();
+                entry.textures = vec![texture.clone(), texture];
+                entry.page = Some(page);
+                entry.color_origin = moved.slot;
+                entry.data_origin = moved.slot + self.data_offset;
+                entry.is_ready = true;
+                continue;
+            }
             let mut old = moved.entry.borrow_mut();
             let new = Rc::new(RefCell::new(Entry {
                 is_ready: true,
@@ -1516,6 +1811,8 @@ impl SpriteCache {
                 color_origin: moved.slot,
                 data_origin: moved.slot + self.data_offset,
                 shadow_mesh: old.shadow_mesh.clone(),
+                color_image: old.color_image.clone(),
+                data_image: old.data_image.clone(),
                 ..Default::default()
             }));
             old.moved_to = Some(new.clone());
@@ -1570,6 +1867,7 @@ impl SpriteCache {
                     size: entry.size,
                     slot: Vector2i::ZERO,
                     page: 0,
+                    restore: false,
                 });
             }
         }
@@ -1721,6 +2019,24 @@ fn copy_sprite(rd: &mut Gd<RenderingDevice>, source: Rid, job: &Job) -> Rid {
         0,
     );
     texture
+}
+
+/// New sprite texture of given format holding the pixels (RGBA8).
+fn upload_sprite(rd: &mut Gd<RenderingDevice>, data_format: DataFormat, size: Vector2i, pixels: &[u8]) -> Rid {
+    let mut format = RdTextureFormat::new_gd();
+    format.set_format(data_format);
+    format.set_width(size.x as u32);
+    format.set_height(size.y as u32);
+    format.set_usage_bits(
+        TextureUsageBits::SAMPLING_BIT | TextureUsageBits::CAN_COPY_TO_BIT | TextureUsageBits::CAN_COPY_FROM_BIT,
+    );
+    format.add_shareable_format(DataFormat::R8G8B8A8_UNORM);
+    format.add_shareable_format(DataFormat::R8G8B8A8_SRGB);
+    let mut data: Array<PackedByteArray> = Array::new();
+    data.push(&PackedByteArray::from(pixels));
+    rd.texture_create_ex(&format, &RdTextureView::new_gd())
+        .data(&data)
+        .done()
 }
 
 fn is_rgba8(rd: &Gd<RenderingDevice>, texture: Rid) -> bool {
