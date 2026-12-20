@@ -169,9 +169,18 @@ var image: Image = await icon.finished
 ```
 
 - `pixels_per_unit` 0 (default) fits the body into the image minus
-  `padding` pixels: a first render measures it (read back), the second is
-  drawn at the largest whole pixels per unit that fits. The body is centred
-  by its pixels.
+  `padding` pixels: a first render measures it (read back, at a scale
+  making its bounds about 320 pixels, so thin parts such as a blade count),
+  the second is drawn at the largest whole pixels per unit that fits. The
+  body is centred by its pixels.
+- `zoom` multiplies the pixels per unit (fitted ones rounded down to whole
+  pixels): above 1 the body is cut off at the image's edges. `offset`
+  moves it from the middle in image pixels (x right, y down).
+- It works in the editor too (an editor plugin's previews, icons baked by
+  a tool): the addon's classes are tool classes, but renderers in edited
+  scenes do nothing; only an icon's own renderer draws there. An icon waits
+  for frames actually drawn (a hidden editor window draws none: call
+  `RenderingServer.force_draw()` deferred meanwhile if it must not wait).
 - Without `animation` the body is drawn as it is (rest pose of a model's
   skeleton); tints, materials and blend shapes are the body's own, so set
   them on the node before handing it over.

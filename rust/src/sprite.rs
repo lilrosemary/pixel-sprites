@@ -7,7 +7,7 @@ use godot::builtin::math::ApproxEq;
 use godot::classes::camera_3d::KeepAspect;
 use godot::classes::geometry_instance_3d::ShadowCastingSetting;
 use godot::classes::{
-    CsgShape3D, GeometryInstance3D, INode3D, Material, Mesh, MeshInstance3D, Node3D, Script, ShaderMaterial,
+    CsgShape3D, Engine, GeometryInstance3D, INode3D, Material, Mesh, MeshInstance3D, Node3D, Script, ShaderMaterial,
 };
 use godot::prelude::*;
 
@@ -32,7 +32,7 @@ use crate::skin;
 /// with the camera meanwhile. [method update_sprite] is cheap while nothing
 /// the sprite depends on changed.
 #[derive(GodotClass)]
-#[class(init, base=Node3D)]
+#[class(init, tool, base=Node3D)]
 pub struct PixelSprite {
     base: Base<Node3D>,
 
@@ -346,6 +346,10 @@ impl PixelSprite {
 #[godot_api]
 impl INode3D for PixelSprite {
     fn enter_tree(&mut self) {
+        if self.cache.is_none() && Engine::singleton().is_editor_hint() {
+            // in an edited scene: only an icon's renderer draws in the editor
+            return;
+        }
         let target = self.base().get_parent().and_then(|p| p.try_cast::<Node3D>().ok());
         if target.is_none() {
             godot_error!("PixelSprite must be a child of a Node3D");
@@ -357,6 +361,9 @@ impl INode3D for PixelSprite {
     }
 
     fn exit_tree(&mut self) {
+        if self.cache.is_none() && Engine::singleton().is_editor_hint() {
+            return;
+        }
         for (id, layers) in self.original_layers.drain() {
             if let Ok(mut geometry) = Gd::<GeometryInstance3D>::try_from_instance_id(id) {
                 geometry.set_layer_mask(layers);

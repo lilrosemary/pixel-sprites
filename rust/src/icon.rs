@@ -16,11 +16,15 @@ use crate::sprite::PixelSprite;
 /// Group of the body, the icon's renderer draws only it.
 const ICON_GROUP: &str = "pixel_sprite_icon";
 
-/// Pixels per unit of the first render, measuring the body when
+/// Pixels per unit of the first render, finding the body's size when
 /// [member PixelSpriteIcon.pixels_per_unit] is 0.
 const MEASURE_PIXELS_PER_UNIT: f32 = 64.;
 
-/// Frames after which an icon that couldn't be rendered gives up.
+/// Size in pixels of the body's bounds in the render measuring it (fitting
+/// it into the image).
+const MEASURE_PIXELS: f32 = 320.;
+
+/// Frames drawn after which an icon that couldn't be rendered gives up.
 const TIMEOUT_FRAMES: i32 = 120;
 
 /// One sprite of a body rendered to an image, e.g. an inventory icon: the
@@ -37,8 +41,9 @@ const TIMEOUT_FRAMES: i32 = 120;
 /// [/codeblock]
 ///
 /// Set the properties before it enters the tree (or use [method render]).
+/// Works in the editor too (an editor plugin's previews).
 #[derive(GodotClass)]
-#[class(init, base=SubViewport)]
+#[class(init, tool, base=SubViewport)]
 pub struct PixelSpriteIcon {
     base: Base<SubViewport>,
 
@@ -68,6 +73,18 @@ pub struct PixelSpriteIcon {
     #[export]
     #[init(val = 2)]
     padding: i32,
+
+    /// Scale of the body: multiplies the pixels per unit (the fitted ones
+    /// rounded down to whole pixels); above 1 the body is bigger than the
+    /// image and cut off at its edges.
+    #[export(range = (0.1, 8., 0.01, or_greater))]
+    #[init(val = 1.)]
+    zoom: f32,
+
+    /// The body moved from the middle of the image, in image pixels (x to
+    /// the right, y down).
+    #[export]
+    offset: Vector2i,
 
     /// Animation played on the body's first [AnimationPlayer], shown at
     /// [member animation_time] (empty: the body as it is, e.g. rest pose).
@@ -106,9 +123,13 @@ pub struct PixelSpriteIcon {
     final_ppu: f32,
     /// Rendering the body to measure it (fitting it into the image).
     measuring: bool,
+    /// The measuring render's scale was chosen from the body's bounds.
+    measure_scaled: bool,
     /// Waiting for the frame showing the sprite to be drawn.
     capturing: bool,
     frames: i32,
+    /// [method Engine.get_frames_drawn] when [member frames] last counted.
+    last_drawn: i32,
     /// Size of the image.
     size: Vector2i,
 }
@@ -173,22 +194,30 @@ impl PixelSpriteIcon {
             let size = self.size;
             let body = Vector2::new(used.size.x.max(1) as f32, used.size.y.max(1) as f32) / self.final_ppu;
             let room = (size - Vector2i::ONE * 2 * self.padding).coord_max(Vector2i::ONE);
-            let fit = (room.x as f32 / body.x).min(room.y as f32 / body.y).floor().max(1.);
+            let fit = (room.x as f32 / body.x).min(room.y as f32 / body.y);
+            let fit = (fit * self.zoom.max(0.01)).floor().max(1.);
             self.final_ppu = fit;
-            self.base_mut().set_size(size);
             if let Some(renderer) = &mut self.renderer {
                 renderer.set("pixels_per_unit", &fit.to_variant());
             }
             return;
         }
-        // the body in the middle, whatever its bounding box was (whole pixels)
-        let size = image.get_size();
+        // the body in the middle (whatever its bounding box was, whole
+        // pixels) plus the offset, cut to the image's size
+        let size = self.size;
         let Some(mut centered) = Image::create_empty(size.x, size.y, false, godot::classes::image::Format::RGBA8)
         else {
             self.finish(Some(image));
             return;
         };
-        centered.blit_rect(&image, used, (size - used.size) / 2);
+        let at = (size - used.size) / 2 + self.offset;
+        // blit_rect wants the destination inside the image: cut the source
+        let start = at.coord_max(Vector2i::ZERO);
+        let end = (at + used.size).coord_min(size);
+        if end.x > start.x && end.y > start.y {
+            let source = Rect2i::new(used.position + (start - at), end - start);
+            centered.blit_rect(&image, source, start);
+        }
         self.finish(Some(centered));
     }
 }
@@ -264,10 +293,14 @@ impl ISubViewport for PixelSpriteIcon {
         renderer.set("update_interval", &0.0f64.to_variant());
         renderer.set("view_angles", &0i32.to_variant());
         renderer.set("snap_to_pixels", &false.to_variant());
+        // only its own body, never other icons' (a template searching the
+        // whole scene)
+        renderer.set("global_search", &false.to_variant());
+        renderer.bind_mut().in_editor = true;
         self.size = size;
         self.measuring = self.pixels_per_unit <= 0.;
         self.final_ppu = if self.pixels_per_unit > 0. {
-            self.pixels_per_unit
+            self.pixels_per_unit * self.zoom.max(0.01)
         } else {
             MEASURE_PIXELS_PER_UNIT
         };
@@ -288,7 +321,13 @@ impl ISubViewport for PixelSpriteIcon {
         if self.capturing || self.image.is_some() {
             return;
         }
-        self.frames += 1;
+        // frames drawn: a window that isn't drawn (hidden, the editor in
+        // the background) draws no viewports either, the icon waits
+        let drawn = Engine::singleton().get_frames_drawn();
+        if drawn != self.last_drawn {
+            self.last_drawn = drawn;
+            self.frames += 1;
+        }
         if self.frames > TIMEOUT_FRAMES {
             godot_warn!("PixelSpriteIcon: the body's sprite wasn't rendered");
             self.finish(None);
@@ -319,11 +358,25 @@ impl ISubViewport for PixelSpriteIcon {
         if !current || ppu != self.final_ppu {
             return;
         }
-        let mut size = self.size;
-        if self.measuring {
-            // the whole sprite in the image
-            size = Vector2i::new((rect.size.x * ppu).round() as i32, (rect.size.y * ppu).round() as i32)
-                .coord_max(Vector2i::ONE);
+        if self.measuring && !self.measure_scaled {
+            // measured at the scale making the body about MEASURE_PIXELS
+            // big: parts thinner than a pixel (a blade) vanish and wouldn't
+            // count (sprite rects come from bounding boxes, too loose)
+            self.measure_scaled = true;
+            let longest = rect.size.x.max(rect.size.y).max(0.001);
+            let wanted = (MEASURE_PIXELS / longest).clamp(8., 1024.).round();
+            if (wanted - self.final_ppu).abs() > 0.5 {
+                self.final_ppu = wanted;
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set("pixels_per_unit", &wanted.to_variant());
+                }
+                return;
+            }
+        }
+        // the whole sprite in the viewport (cut to the image when captured)
+        let size = Vector2i::new((rect.size.x * ppu).round() as i32, (rect.size.y * ppu).round() as i32)
+            .coord_max(Vector2i::ONE);
+        if self.base().get_size() != size {
             self.base_mut().set_size(size);
         }
         // camera on the sprite's rect, its pixels on the screen's

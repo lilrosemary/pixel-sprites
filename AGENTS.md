@@ -188,7 +188,15 @@ while running (`on_set` marks them, applied in the next `process`).
   `pixel_sprite_icon`), waits for `PixelSprite.is_current()`, frames the
   camera on `get_sprite_rect()` so sprite pixels land on image pixels,
   reads the viewport back after `frame_post_draw`. Fitting renders once at
-  64 pixels per unit to measure the body's used rect.
+  64 pixels per unit, then again at the scale making the sprite rect about
+  `MEASURE_PIXELS` big (thin parts vanish at small scales), to measure the
+  body's used rect. The final render shows the whole sprite, `_capture`
+  cuts the image (centred + `offset`) out of it. Its timeout counts frames
+  drawn (`Engine.get_frames_drawn`), not processed.
+- Editor: `PixelSpriteRenderer`, `PixelSprite` and `PixelSpriteIcon` are
+  `tool` classes so icons render in the editor (a game's editor plugin);
+  a renderer does nothing there unless `in_editor` (set by the icon for its
+  own renderer), a sprite without a cache neither.
 - See-through circle: style parameters like the others, except
   `see_through_origin`, which is meant to be set every frame: its setter
   (and `on_set` skipping it) updates only that parameter on every material

@@ -35,9 +35,13 @@ const PROCESS_PRIORITY: i32 = 1000;
 /// ([signal PixelSprite.hovered]), sprites are picked by their pixels
 /// ([method PixelSprite.intersect_ray]), not by collision shapes.
 #[derive(GodotClass)]
-#[class(init, base=Node)]
+#[class(init, tool, base=Node)]
 pub struct PixelSpriteRenderer {
     base: Base<Node>,
+
+    /// Draws in the editor too (a [PixelSpriteIcon]'s renderer); other
+    /// renderers do nothing there.
+    pub(crate) in_editor: bool,
 
     /// Nodes of this class (native or `class_name`, including subclasses)
     /// under the renderer's parent are drawn as sprites.
@@ -498,6 +502,9 @@ impl PixelSpriteRenderer {
 #[godot_api]
 impl INode for PixelSpriteRenderer {
     fn enter_tree(&mut self) {
+        if self.inactive() {
+            return;
+        }
         if !self.priority_set {
             // after animations and everything moving bodies, so a pose
             // shows in the frame it's set (unless changed in the scene)
@@ -509,6 +516,9 @@ impl INode for PixelSpriteRenderer {
     }
 
     fn ready(&mut self) {
+        if self.inactive() {
+            return;
+        }
         // sprites are attached at the end of this frame, updated in the next
         self.ready_frame = Engine::singleton().get_process_frames();
         self.started = false;
@@ -533,6 +543,9 @@ impl INode for PixelSpriteRenderer {
     }
 
     fn exit_tree(&mut self) {
+        if self.inactive() {
+            return;
+        }
         let this = self.to_gd();
         let mut tree = self.base().get_tree();
         for (signal, method) in [
@@ -569,6 +582,9 @@ impl INode for PixelSpriteRenderer {
     }
 
     fn process(&mut self, delta: f64) {
+        if self.inactive() {
+            return;
+        }
         let start = Time::singleton().get_ticks_usec();
         self.process_sprites(delta);
         if let Some(cache) = &self.cache {
@@ -579,6 +595,9 @@ impl INode for PixelSpriteRenderer {
     }
 
     fn input(&mut self, event: Gd<InputEvent>) {
+        if self.inactive() {
+            return;
+        }
         if event.try_cast::<InputEventMouseMotion>().is_ok() {
             // over the scene again in unhandled_input unless the GUI takes it
             self.mouse_position = None;
@@ -586,6 +605,9 @@ impl INode for PixelSpriteRenderer {
     }
 
     fn unhandled_input(&mut self, event: Gd<InputEvent>) {
+        if self.inactive() {
+            return;
+        }
         if let Ok(mouse) = event.try_cast::<InputEventMouse>() {
             self.mouse_position = Some(mouse.get_position());
         }
@@ -620,6 +642,12 @@ impl INode for PixelSpriteRenderer {
 }
 
 impl PixelSpriteRenderer {
+    /// In the editor, unless it draws there ([member in_editor]): renderers
+    /// in edited scenes do nothing.
+    fn inactive(&self) -> bool {
+        !self.in_editor && Engine::singleton().is_editor_hint()
+    }
+
     /// Update due sprites and the hover.
     fn process_sprites(&mut self, delta: f64) {
         if self.settings_dirty {

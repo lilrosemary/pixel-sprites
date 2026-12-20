@@ -12,6 +12,7 @@ use godot::init::{ExtensionLibrary, gdextension};
 
 mod cache;
 mod icon;
+pub use icon::PixelSpriteIcon;
 mod renderer;
 mod skin;
 mod sprite;
