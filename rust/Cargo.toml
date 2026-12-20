@@ -10,21 +10,22 @@ description = "Pixel sprites Godot addon: 3D bodies drawn as lit pixel art sprit
 # cdylib: the addon's own GDExtension; rlib: linked into a game's (README)
 crate-type = ["cdylib", "rlib"]
 
-# godot is pinned to 0.5.5 on every target (Cargo picks one 0.5.x per crate):
-# 0.5.6 doesn't compile for wasm32 (RustVariant asserts 8-byte alignment,
-# the opaque Variant is 4-byte aligned on 32-bit targets; still on gdext
-# master as of 2026-12-05).
-# api-4-7: Cargo merges the features of a game's crate linking this one and
+# godot comes from gdext's git master at one commit (Cargo merges a game's
+# godot dependency with this one: use the same source and commit there): the
+# first with the Godot 4.8 API level and a wasm32 build that compiles
+# (0.5.6's asserts an 8-byte aligned Variant). Move to the crates.io release
+# once one has both (0.5.7).
+# api-4-8: Cargo merges the features of a game's crate linking this one and
 # gdext allows one api-* only, so it must be the same in all of them.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-godot = { version = "=0.5.5", features = ["api-4-7", "register-docs"] }
+godot = { git = "https://github.com/godot-rust/gdext", rev = "3e8e8b0347", features = ["api-4-8", "register-docs"] }
 
 # Web build: single-threaded wasm (export with Thread Support off). The
 # prebuilt api-4-x bindings are 64-bit only, wasm32 needs api-custom, which
 # dumps the API of GDRUST_GODOT_BIN (set in .cargo/config.toml), so the web
 # library needs that Godot version.
 [target.'cfg(target_family = "wasm")'.dependencies]
-godot = { version = "=0.5.5", features = ["api-custom", "experimental-wasm", "experimental-wasm-nothreads", "lazy-function-tables"] }
+godot = { git = "https://github.com/godot-rust/gdext", rev = "3e8e8b0347", features = ["api-custom", "experimental-wasm", "experimental-wasm-nothreads", "lazy-function-tables"] }
 
 # The game loads the dev build in the editor and debug exports: dependencies
 # optimized (gdext's FFI glue), own code at O1 so it still rebuilds fast.

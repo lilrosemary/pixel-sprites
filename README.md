@@ -1,6 +1,6 @@
 # Pixel sprites
 
-Draws 3D bodies (characters, props) in Godot (4.7+) as lit pixel art
+Draws 3D bodies (characters, props) in Godot (4.8+) as lit pixel art
 sprites: each body is rendered into a small sprite at a fixed resolution
 and shown on a camera facing quad that is lit, shadowed and intersects
 the world like the meshes would. Animations (also skinned meshes) and

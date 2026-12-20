@@ -40,8 +40,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use godot::builtin::RustCallable;
 use godot::builtin::{Callable, Rid};
@@ -57,7 +57,7 @@ use godot::classes::rendering_device::{DataFormat, TextureUsageBits};
 use godot::classes::sub_viewport::UpdateMode;
 use godot::classes::viewport::{Msaa, ScreenSpaceAa};
 use godot::classes::{
-    ArrayMesh, BaseMaterial3D, Camera3D, CanvasItemMaterial, Environment, Image, ImageTexture, Material, Mesh,
+    ArrayMesh, BaseMaterial3D, Camera3D, CanvasItemMaterial, ClassDb, Environment, Image, ImageTexture, Material, Mesh,
     MeshInstance3D, PointMesh, QuadMesh, RdTextureFormat, RdTextureView, RenderingDevice, RenderingServer, Shader,
     ShaderMaterial, Sprite2D, SubViewport, SurfaceTool, Texture2D, Texture2Drd, Time, World3D,
 };
@@ -1175,7 +1175,7 @@ impl SpriteCache {
         let (Some(color), Some(data)) = (entry.color_image.take(), entry.data_image.take()) else {
             return;
         };
-        let format = match RenderingServer::singleton().get_rendering_device() {
+        let format = match rendering_device() {
             Some(mut rd) if entry.color_rd.is_valid() => rd
                 .texture_get_format(entry.color_rd)
                 .map_or(DataFormat::R8G8B8A8_UNORM, |format| format.get_format()),
@@ -1249,7 +1249,7 @@ impl SpriteCache {
             ..Default::default()
         };
         let mut from = None;
-        if gpu && let Some(mut rd) = RenderingServer::singleton().get_rendering_device() {
+        if gpu && let Some(mut rd) = rendering_device() {
             entry.color_rd = upload_sprite(&mut rd, stored.format, stored.size, &stored.color);
             entry.data_rd = upload_sprite(&mut rd, stored.format, stored.size, &stored.data);
             entry.textures = [entry.color_rd, entry.data_rd]
@@ -1700,7 +1700,7 @@ impl SpriteCache {
     /// and request their images for picking.
     fn copy_sprites(&mut self, jobs: &[Job]) {
         let server = RenderingServer::singleton();
-        let Some(mut rd) = server.get_rendering_device() else {
+        let Some(mut rd) = rendering_device() else {
             return;
         };
         let color_source = server.texture_get_rd_texture(self.color_viewport.get_texture().unwrap().get_rid());
@@ -1911,7 +1911,7 @@ impl SpriteCache {
                 texture.set_texture_rd_rid(Rid::Invalid);
             }
         }
-        if let Some(mut rd) = RenderingServer::singleton().get_rendering_device() {
+        if let Some(mut rd) = rendering_device() {
             for rid in [entry.color_rd, entry.data_rd] {
                 if rid.is_valid() {
                     rd.free_rid(rid);
@@ -2088,12 +2088,26 @@ fn create_instance(part: &Part, place: Transform3D) -> Gd<MeshInstance3D> {
     instance
 }
 
+/// The rendering device, None under the Compatibility renderer and in
+/// builds without one: Godot 4.8's web templates don't have the method
+/// at all (calling it panics in gdext, "Failed to load class method").
+fn rendering_device() -> Option<Gd<RenderingDevice>> {
+    static HAS_METHOD: OnceLock<bool> = OnceLock::new();
+    let has =
+        *HAS_METHOD.get_or_init(|| ClassDb::singleton().class_has_method("RenderingServer", "get_rendering_device"));
+    if has {
+        RenderingServer::singleton().get_rendering_device()
+    } else {
+        None
+    }
+}
+
 /// Whether the RenderingDevice exists and is used from this (the main)
 /// thread: render thread calls then run right away. Otherwise sprites are
 /// read back instead of copied on the GPU.
 fn renders_on_this_thread() -> bool {
     let mut server = RenderingServer::singleton();
-    if server.get_rendering_device().is_none() {
+    if rendering_device().is_none() {
         return false;
     }
     let called = Arc::new(AtomicBool::new(false));

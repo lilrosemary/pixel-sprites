@@ -13,9 +13,8 @@ dependencies = [
 
 [[package]]
 name = "gdextension-api"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3489a9e7463353467db3cfe3eb12de31c9b6200e4f928bde4959bf5db5b31d2f"
+version = "0.5.2"
+source = "git+https://github.com/godot-rust/godot4-prebuilt?branch=release-v0.5#8da3be429674be2cc550ef6ddd287038cb8fb11e"
 
 [[package]]
 name = "glam"
@@ -25,9 +24,8 @@ checksum = "f70749695b063ecbf6b62949ccccde2e733ec3ecbbd71d467dca4e5c6c97cca0"
 
 [[package]]
 name = "godot"
-version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e21dfe3a0c8c253cb293a4f915f2359fdb4cf45a4d0557cb1841ea99aae4edfb"
+version = "0.5.6"
+source = "git+https://github.com/godot-rust/gdext?rev=3e8e8b0347#3e8e8b0347657d91ec1323ab169d93f71f64c4b9"
 dependencies = [
  "godot-core",
  "godot-macros",
@@ -35,9 +33,8 @@ dependencies = [
 
 [[package]]
 name = "godot-bindings"
-version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ce6fed360f27cc44ee188246880bb842cdb96bf13aec1d0ec31cccfa50b1cf6"
+version = "0.5.6"
+source = "git+https://github.com/godot-rust/gdext?rev=3e8e8b0347#3e8e8b0347657d91ec1323ab169d93f71f64c4b9"
 dependencies = [
  "gdextension-api",
  "regex",
@@ -46,15 +43,13 @@ dependencies = [
 
 [[package]]
 name = "godot-cell"
-version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edc4695597110f27de8f0adbdf3afd01692e3596cc89de2aaa2a42d31b93bfc4"
+version = "0.5.6"
+source = "git+https://github.com/godot-rust/gdext?rev=3e8e8b0347#3e8e8b0347657d91ec1323ab169d93f71f64c4b9"
 
 [[package]]
 name = "godot-codegen"
-version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08409103fba47d9cb5b64dcb0b679b06ba3153d9c96d5e918bb97f065d553c60"
+version = "0.5.6"
+source = "git+https://github.com/godot-rust/gdext?rev=3e8e8b0347#3e8e8b0347657d91ec1323ab169d93f71f64c4b9"
 dependencies = [
  "godot-bindings",
  "heck",
@@ -65,9 +60,8 @@ dependencies = [
 
 [[package]]
 name = "godot-core"
-version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40ab630dbc7ce797f09eda29025ebadab1b700778c988ad19c47bddc51874a90"
+version = "0.5.6"
+source = "git+https://github.com/godot-rust/gdext?rev=3e8e8b0347#3e8e8b0347657d91ec1323ab169d93f71f64c4b9"
 dependencies = [
  "glam",
  "godot-bindings",
@@ -78,9 +72,8 @@ dependencies = [
 
 [[package]]
 name = "godot-ffi"
-version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18c296047c042d74828b2cb2e71bbadd22dd4ff98346c696b6c0a4a5decbf57f"
+version = "0.5.6"
+source = "git+https://github.com/godot-rust/gdext?rev=3e8e8b0347#3e8e8b0347657d91ec1323ab169d93f71f64c4b9"
 dependencies = [
  "godot-bindings",
  "godot-codegen",
@@ -89,9 +82,8 @@ dependencies = [
 
 [[package]]
 name = "godot-macros"
-version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9ffca7ec0dfad5885a96b3819b3dafc1014c36d2931464f96d9ab0bee87b52e"
+version = "0.5.6"
+source = "git+https://github.com/godot-rust/gdext?rev=3e8e8b0347#3e8e8b0347657d91ec1323ab169d93f71f64c4b9"
 dependencies = [
  "godot-bindings",
  "litrs",

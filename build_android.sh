@@ -12,7 +12,7 @@
 # cargo-ndk and ANDROID_NDK_HOME pointing at the NDK. ANDROID_ABIS (default
 # arm64-v8a, the export preset's only architecture; space separated, e.g.
 # "arm64-v8a x86_64" for an x86_64 emulator, then add the x86_64 target too)
-# and ANDROID_API (default 24, the lowest Android Godot 4.7 supports) can be
+# and ANDROID_API (default 24, the lowest Android Godot 4.8 supports) can be
 # overridden.
 set -euo pipefail
 
