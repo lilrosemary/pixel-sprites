@@ -7,7 +7,7 @@ use godot::builtin::math::ApproxEq;
 use godot::classes::camera_3d::KeepAspect;
 use godot::classes::geometry_instance_3d::ShadowCastingSetting;
 use godot::classes::{
-    CsgShape3D, Engine, GeometryInstance3D, INode3D, Material, Mesh, MeshInstance3D, Node3D, Script, ShaderMaterial,
+    Engine, GeometryInstance3D, INode3D, Material, Mesh, MeshInstance3D, Node3D, Script, ShaderMaterial,
 };
 use godot::prelude::*;
 
@@ -20,7 +20,7 @@ use crate::skin;
 /// may animate) but aren't drawn, the shadow is cast by the cached shadow
 /// mesh of the shown sprite's pose, so it changes with the sprite.
 ///
-/// The body is every [MeshInstance3D] and root [CSGShape3D] under the parent,
+/// The body is every [MeshInstance3D] under the parent,
 /// except under top level nodes and nodes of
 /// [member PixelSpriteRenderer.excluded_classes]. Skinned meshes are drawn
 /// in their skeleton's current pose.
@@ -147,7 +147,6 @@ struct BodyPart {
     /// kind is in between.
     parents: Option<Vec<Gd<Node3D>>>,
     instance: Option<Gd<MeshInstance3D>>,
-    csg: Option<Gd<CsgShape3D>>,
     skin: Option<std::rc::Rc<skin::SkinBinding>>,
 }
 
@@ -643,14 +642,7 @@ impl PixelSprite {
             let mut surface_materials = Vec::new();
             let mut binds = None;
             let mut blend_weights = Vec::new();
-            let mesh = if let Some(csg) = &part.csg {
-                let meshes = csg.get_meshes();
-                if meshes.len() < 2 {
-                    // built later in the frame
-                    return None;
-                }
-                meshes.get(1).and_then(|m| m.try_to::<Gd<Mesh>>().ok())
-            } else if let Some(instance) = &part.instance {
+            let mesh = if let Some(instance) = &part.instance {
                 let mesh = instance.get_mesh();
                 if let Some(mesh) = &mesh {
                     for i in 0..mesh.get_surface_count() {
@@ -752,7 +744,6 @@ impl PixelSprite {
                     let instance = geometry.clone().try_cast::<MeshInstance3D>().ok();
                     self.geometry.push(BodyPart {
                         parents: parents_up_to(&geometry, &target),
-                        csg: geometry.clone().try_cast::<CsgShape3D>().ok(),
                         skin: instance.as_ref().and_then(skin::SkinBinding::of).map(std::rc::Rc::new),
                         instance,
                         geometry,
@@ -828,8 +819,7 @@ fn parents_up_to(geometry: &Gd<GeometryInstance3D>, target: &Gd<Node3D>) -> Opti
     None
 }
 
-/// Meshes making up the body under `node`: mesh instances and root CSG
-/// shapes, skipping sprites, top level nodes and excluded classes.
+/// Meshes making up the body under `node`: mesh instances, skipping sprites, top level nodes and excluded classes.
 fn find_geometry(node: &Gd<Node>, excluded: &[StringName], out: &mut Vec<Gd<GeometryInstance3D>>) {
     for child in node.get_children().iter_shared() {
         if child.clone().try_cast::<PixelSprite>().is_ok() {
@@ -845,11 +835,7 @@ fn find_geometry(node: &Gd<Node>, excluded: &[StringName], out: &mut Vec<Gd<Geom
         if excluded.iter().any(|class| is_class(&child, class)) {
             continue;
         }
-        if let Ok(csg) = child.clone().try_cast::<CsgShape3D>() {
-            if csg.is_root_shape() {
-                out.push(csg.upcast());
-            }
-        } else if let Ok(instance) = child.clone().try_cast::<MeshInstance3D>() {
+        if let Ok(instance) = child.clone().try_cast::<MeshInstance3D>() {
             out.push(instance.upcast());
         }
         find_geometry(&child, excluded, out);

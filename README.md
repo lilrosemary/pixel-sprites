@@ -35,10 +35,10 @@ two shaders are Godot files next to it.
    renderers kept together under one node).
 
 The renderer adds a `PixelSprite` child to every target. The body is every
-`MeshInstance3D` and root `CSGShape3D` under the target, except top level
-nodes and nodes of `excluded_classes` (e.g. effects played on a
-character). The meshes stay in the tree (they may animate) but aren't
-drawn; removing the renderer draws them again. Skinned meshes are posed on
+`MeshInstance3D` under the target, except top level nodes and nodes of
+`excluded_classes` (e.g. effects played on a character). The meshes stay
+in the tree (they may animate) but aren't drawn; removing the renderer
+draws them again. Skinned meshes are posed on
 the CPU (their arrays are read once per mesh), so skeleton animations
 show; so do blend shapes (the mesh instance's blend shape weights are mixed
 in on the CPU too, a changed weight renders the sprite again).
